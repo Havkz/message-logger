@@ -1,7 +1,7 @@
 /**
  * @name Message Logger
  * @author havkz
- * @version 1.5.4
+ * @version 1.5.5
  * @description Local edited/deleted message history in Discord's original layout. No telemetry or external dependencies.
  */
 
@@ -64,7 +64,7 @@ function messageMedia(message) {
         const filename = attachment.filename ?? mediaUrl(url).pathname;
         const video = /^video\//i.test(type) || /\.(?:mp4|webm|mov)$/i.test(filename);
         if (video || /^image\//i.test(type) || /\.(?:gif|png|jpe?g|webp|avif|bmp)$/i.test(filename)) {
-            result.push({url, video, width: attachment.width, height: attachment.height, alt: attachment.description});
+            result.push({url, original: mediaUrl(attachment.url) && attachment.url, video, width: attachment.width, height: attachment.height, alt: attachment.description});
         }
     }
     for (const embed of Array.isArray(message?.embeds) ? message.embeds.slice(0, 10) : []) {
@@ -179,9 +179,13 @@ html [data-lml-deleted], html [data-lml-deleted] * { color: var(--text-danger, v
 [data-lml-rows] { display: contents; }
 [data-lml-media-fallback] { display: block; max-width: 100%; height: auto; }
 [data-lml-media] { pointer-events: auto !important; }
-[data-lml-native=deleted] [data-lml-media]:not(:hover):not(:focus-visible) { filter: url(#lml-deleted-media-tint) !important; }
-[data-lml-gif-preview] { cursor: pointer; visibility: visible !important; }
-[data-lml-gif-preview]:focus-visible { outline: 2px solid var(--text-link, currentColor); outline-offset: 2px; }
+[data-lml-native=deleted] [data-lml-media] {
+    outline: 1px solid #e66a74; outline-offset: -1px;
+    box-shadow: 0 1px 6px rgba(230, 83, 96, .4);
+}
+img[data-lml-media], [data-lml-gif-preview] { cursor: pointer; visibility: visible !important; }
+[data-lml-gif-preview] { display: block !important; opacity: 1 !important; }
+[data-lml-native] [data-lml-media]:focus-visible, [data-lml-native] a:focus-visible > [data-lml-media] { outline: 2px solid var(--text-link, currentColor); outline-offset: 2px; }
 html [data-lml-native=deleted] [data-lml-content], html [data-lml-native=deleted] [data-lml-content] * { color: var(--text-danger, var(--status-danger, #f23f42)) !important; -webkit-text-fill-color: currentColor !important; }
 html [data-lml-native=edited] [data-lml-content], html [data-lml-native=edited] [data-lml-content] * { color: var(--text-muted, var(--text-secondary, #9da2aa)) !important; -webkit-text-fill-color: currentColor !important; }
 `;
@@ -502,18 +506,6 @@ module.exports = class LocalMessageLogger {
     watchChat(selected) {
         const root = typeof document !== 'undefined' && (document.getElementById('app-mount') || document.body);
         if (!root || !selected?.getChannelId) return;
-        const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
-        const filter = document.createElementNS(svg.namespaceURI, 'filter');
-        const matrix = document.createElementNS(svg.namespaceURI, 'feColorMatrix');
-        svg.setAttribute('aria-hidden', 'true');
-        svg.style.cssText = 'position:absolute;width:0;height:0;pointer-events:none';
-        filter.id = 'lml-deleted-media-tint';
-        filter.setAttribute('color-interpolation-filters', 'sRGB');
-        // Blend every visible pixel with 50% red without changing geometry or hit testing.
-        matrix.setAttribute('values', '0.5 0 0 0 0.5  0 0.5 0 0 0  0 0 0.5 0 0  0 0 0 1 0');
-        filter.append(matrix);
-        svg.append(filter);
-        root.before(svg);
         this.renderChat = () => {
             const channelId = selected.getChannelId();
             const list = root.querySelector(CHAT);
@@ -539,7 +531,6 @@ module.exports = class LocalMessageLogger {
             root.removeEventListener('contextmenu', this.openLoggedMessageMenu, true);
             root.removeEventListener('click', this.onLoggedMessageClick, true);
             observer.disconnect();
-            svg.remove();
             selected.removeChangeListener?.(this.scheduleChat);
             if (this.frame !== null) cancelAnimationFrame(this.frame);
             this.frame = this.renderChat = null;
@@ -788,7 +779,22 @@ module.exports = class LocalMessageLogger {
         return row;
     }
 
+    openImage(image, preview, original = preview, width, height) {
+        if (!mediaUrl(preview) || !mediaUrl(original)) return false;
+        const api = typeof BdApi === 'undefined' ? null : BdApi;
+        // Use the same lazy lightbox opener as Discord, so native zoom components and plugin hooks run.
+        const open = this.openMediaModal ??= api?.Webpack?.getBySource?.('numMediaItems:', 'hasMediaOptions:', 'shouldHideMediaOptions', {searchExports: true});
+        if (typeof open !== 'function') return false;
+        const animated = isGif(original) || isGif(preview);
+        open({location: 'LazyImageZoomable', startingIndex: 0, items: [{type: 'IMAGE',
+            url: preview, original, zoomThumbnailPlaceholder: image.currentSrc || preview, alt: image.alt,
+            width: width || image.naturalWidth || image.width || undefined, height: height || image.naturalHeight || image.height || undefined,
+            animated, srcIsAnimated: animated, trigger: 'CLICK'}]});
+        return true;
+    }
+
     restoreMedia(row, media) {
+        if (!row.querySelector('img[src], video') && !media.length) return;
         const doc = row.ownerDocument;
         const key = value => {
             const url = mediaUrl(value);
@@ -797,6 +803,12 @@ module.exports = class LocalMessageLogger {
         };
         const present = new Map();
         const videos = new Map();
+        const images = new Map();
+        const api = typeof BdApi === 'undefined' ? null : BdApi;
+        const settings = name => api?.Webpack?.getStore?.(name);
+        const reducedMotion = !!settings('AccessibilityStore')?.prefersReducedMotion || doc.defaultView.matchMedia('(prefers-reduced-motion: reduce)').matches;
+        const autoPlay = !reducedMotion && (settings('UserSettingsOverridesStore')?.getOverride?.('gifAutoPlay')?.value ??
+            settings('AccessibilityStore')?.gifAutoPlay ?? settings('UserSettingsProtoStore')?.settings?.textAndImages?.gifAutoPlay?.value ?? true);
         for (const node of row.querySelectorAll('img[src], video')) {
             const source = node.getAttribute('src') ?? node.querySelector('source[src]')?.getAttribute('src');
             const id = key(source);
@@ -806,15 +818,17 @@ module.exports = class LocalMessageLogger {
             if (video) videos.set(node, false);
             if (video || /\/(?:attachments|external)\//.test(mediaUrl(source).pathname) || isGif(source) && node.closest('[class*="imageWrapper_"]')) {
                 node.setAttribute('data-lml-media', '');
+                if (!video) images.set(node, {preview: source, original: source});
             }
         }
-        for (const {url, video = false, gif = false, poster, width, height, alt} of media) {
+        for (const {url, original = url, video = false, gif = false, poster, width, height, alt} of media) {
             const id = `${video}:${key(url)}`;
             const existing = present.get(id);
             if (existing) {
                 existing.setAttribute('data-lml-media', '');
                 if (gif) videos.set(existing, true);
                 if (gif && poster && !existing.hasAttribute('poster')) existing.poster = poster;
+                if (!video) images.set(existing, {preview: url, original, width, height});
                 continue;
             }
             const node = doc.createElement(video ? 'video' : 'img');
@@ -824,6 +838,7 @@ module.exports = class LocalMessageLogger {
             } else {
                 node.alt = typeof alt === 'string' ? alt.slice(0, 1000) : isGif(url) ? 'GIF' : 'Bild';
                 node.loading = 'lazy';
+                images.set(node, {preview: url, original, width, height});
             }
             if (Number.isFinite(width) && width > 0) {
                 node.width = Math.min(400, width);
@@ -835,7 +850,10 @@ module.exports = class LocalMessageLogger {
             const placeholder = (gif && poster ? present.get(`false:${key(poster)}`) : null) ??
                 ((gif || isGif(url)) ? row.querySelector('img[alt="GIF" i]:not([src])') : null) ??
                 (video ? row.querySelector('video:not([src]):not(:has(source[src]))') : null);
-            if (placeholder) placeholder.replaceWith(node);
+            if (placeholder) {
+                images.delete(placeholder);
+                placeholder.replaceWith(node);
+            }
             else {
                 const body = row.querySelector('[data-lml-content]');
                 if (body && body !== row) body.after(node);
@@ -843,20 +861,58 @@ module.exports = class LocalMessageLogger {
             }
             present.set(id, node);
         }
+        for (const [image, {preview, original, width, height}] of images) {
+            const anchor = image.closest('a');
+            const control = anchor ?? image;
+            if (isGif(original) || isGif(preview)) {
+                const animated = mediaUrl(isGif(preview) ? preview : original);
+                if (animated.hostname === 'cdn.discordapp.com' && animated.pathname.startsWith('/attachments/')) animated.hostname = 'media.discordapp.net';
+                animated.searchParams.set('format', 'webp');
+                animated.searchParams.set('animated', 'true');
+                const still = new URL(animated);
+                still.searchParams.delete('animated');
+                image.src = autoPlay ? animated.href : still.href;
+                if (!autoPlay && !reducedMotion) {
+                    const play = () => { image.src = animated.href; };
+                    const pause = () => { image.src = still.href; };
+                    control.addEventListener('pointerenter', play);
+                    control.addEventListener('pointerleave', pause);
+                    control.addEventListener('focus', play);
+                    control.addEventListener('blur', pause);
+                }
+            }
+            if (!anchor?.hasAttribute('href')) {
+                control.tabIndex = 0;
+                control.setAttribute('role', 'button');
+            }
+            const open = () => this.openImage(image, preview, original, width, height);
+            control.addEventListener('click', event => {
+                if (!event.defaultPrevented && !event.ctrlKey && !event.altKey && !event.metaKey && !event.shiftKey && open()) event.preventDefault();
+            });
+            control.addEventListener('keydown', event => {
+                if (!event.defaultPrevented && !event.repeat && (event.key === ' ' || event.key === 'Enter' && !anchor?.hasAttribute('href')) && open()) event.preventDefault();
+            });
+        }
         for (const [video, gif] of videos) {
             video.controls = !gif;
             video.preload = 'none';
             if (!gif) continue;
             row.querySelector('img[alt="GIF" i]:not([src])')?.remove();
+            for (let wrapper = video.parentElement; wrapper && wrapper !== row; wrapper = wrapper.parentElement) {
+                if (wrapper.style.display === 'none') wrapper.style.removeProperty('display');
+            }
+            video.preload = autoPlay ? 'auto' : 'metadata';
             video.loop = video.muted = video.playsInline = true;
+            video.defaultMuted = true;
+            video.autoplay = autoPlay;
             video.setAttribute('data-lml-gif-preview', '');
             video.setAttribute('role', 'button');
             video.setAttribute('aria-label', 'GIF abspielen oder pausieren');
             video.tabIndex = 0;
             const play = () => video.play().catch(() => {});
-            if (!doc.defaultView.matchMedia('(prefers-reduced-motion: reduce)').matches) {
+            if (!reducedMotion) {
                 video.addEventListener('pointerenter', play);
-                video.addEventListener('pointerleave', () => video.pause());
+                video.addEventListener('pointerleave', () => { if (!autoPlay) video.pause(); });
             }
             const toggle = event => {
                 event.preventDefault();

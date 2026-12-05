@@ -16,7 +16,7 @@ A BetterDiscord plugin that shows deleted messages and earlier edits directly in
 - Displays deleted messages in red and earlier edits in gray alongside the current message, using Discord’s existing chat layout where available.
 - Right-click a red copy and choose **Nachricht löschen** to remove that message and its edit history from your local log only. If MessageUtilities is enabled and **Ctrl + left-click** is its active Delete Message binding, the same shortcut removes red copies or individual gray edit versions. You can also clear the whole log in plugin settings.
 - Ignores edits to your own messages and leaves messages deleted from this client removed. Deletions by others can still be logged, including deletions of your messages. A deletion from another device on your own account is not reliably distinguishable from a deletion by somebody else.
-- Restores supported images, video uploads, and GIF previews while the saved Discord media address still works. Deleted media has a 50% red tint that clears on hover. GIF video previews play on hover without video controls and also support click or keyboard playback. With reduced motion enabled, playback is manual.
+- Restores supported images, video uploads, and GIF previews while the saved Discord media address still works. A slim red outline marks deleted media without tinting it. Clicking a restored image opens Discord’s media viewer when the native viewer is available. GIF previews follow Discord’s autoplay setting and respect reduced motion.
 
 ## Storage and compatibility
 

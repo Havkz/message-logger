@@ -8,9 +8,10 @@ li { list-style: none; margin: 8px 0; }
 video, .sample { display: block; width: 100px; height: 60px; }
 .avatar_fixture { width: 16px; height: 16px; }
 </style>
-<p>Run from a local HTTP server. Hover the video, move away, then click it and press Space or Enter. No Discord connection is used.</p>
+<p>Run from a local HTTP server. The checks use mocked video playback and a mocked photo modal. No Discord connection is used.</p>
 <ul id="previews"></ul>
 <pre id="results" aria-live="polite">Starting…</pre>
+<output id="result">PENDING</output>
 <script>window.module = {exports: null};</script>
 <script src="MessageLogger.plugin.js"></script>
 <script>
@@ -27,16 +28,29 @@ video, .sample { display: block; width: 100px; height: 60px; }
     try {
         const style = document.createElement('style');
         const rows = new Map();
+        const access = {gifAutoPlay: true};
+        const imageCalls = [];
+        let override;
+        let reducedMotion = false;
+        window.matchMedia = query => ({matches: query === '(prefers-reduced-motion: reduce)' && reducedMotion});
+        const playing = new WeakSet();
+        Object.defineProperty(HTMLVideoElement.prototype, 'paused', {get() { return !playing.has(this); }});
+        HTMLVideoElement.prototype.play = function () { playing.add(this); return Promise.resolve(); };
+        HTMLVideoElement.prototype.pause = function () { playing.delete(this); };
         const dispatcher = {_interceptors: [], addInterceptor(fn) { this._interceptors.push(fn); }};
         window.BdApi = {
             DOM: {addStyle(_, text) { style.textContent = text; document.head.append(style); }, removeStyle() { style.remove(); }},
             Data: {load() { return []; }},
             UI: {showToast(message) { throw new Error(message); }},
             Patcher: {instead() { return () => {}; }},
-            Webpack: {getModule() { return {}; }, getStore(name) {
+            Webpack: {getModule() { return {}; }, getBySource(...markers) {
+                if (markers.includes('hasMediaOptions:')) return data => imageCalls.push(data);
+            }, getStore(name) {
                 if (name === 'MessageStore') return {_dispatcher: dispatcher, getMessage: (_, id) => rows.get(id)};
                 if (name === 'ChannelStore') return {getChannel: () => ({name: 'Fixture'})};
                 if (name === 'SelectedChannelStore') return {getChannelId: () => '1'};
+                if (name === 'AccessibilityStore') return access;
+                if (name === 'UserSettingsOverridesStore') return {getOverride: () => override};
             }}
         };
         const logger = new module.exports();
@@ -52,7 +66,8 @@ video, .sample { display: block; width: 100px; height: 60px; }
             row.id = `chat-messages-1-${id}`;
             row.innerHTML = `<img class="avatar_fixture" src="${cdn}/avatars/100/fixture.png" alt="Avatar">` +
                 (content ? `<div id="message-content-${id}">${content}</div>` : '') +
-                (data.attachments ? `<img class="sample" src="${imageURL}" alt="Upload">` : '');
+                (id === '2' ? `<div class="videoWrapper_fixture" style="display: none"><video preload="none" src="${embed.video.url}"></video></div>` : '') +
+                (data.attachments ? `<a class="originalLink_fixture" href="${imageURL}" target="_blank"><img class="sample" src="${imageURL}" alt="Upload"></a>` : '');
             output.append(row);
             const [entry] = logger.capture(edited ? {type: 'MESSAGE_UPDATE', message: {channel_id: '1', id, content: 'New text'}} :
                 {type: 'MESSAGE_DELETE', channelId: '1', id}, {getMessage: (_, key) => rows.get(key)}, null);
@@ -60,51 +75,84 @@ video, .sample { display: block; width: 100px; height: 60px; }
             return entry;
         };
         const entries = [capture('2', 'GIFV', {embeds: [embed]}), capture('3', '', {attachments: [attachment]}),
-            capture('4', 'Edited upload', {attachments: [attachment]}, true)];
+            capture('4', 'Edited upload', {attachments: [attachment]}, true), capture('5', 'GIFV without markup', {embeds: [embed]})];
         check('Empty-text upload captured', entries[1]?.before === '');
         const restoredLogger = new module.exports();
-        const restored = JSON.parse(JSON.stringify(entries)).map(entry => entry && restoredLogger.nativeVersion(entry, entry.type, document));
+        const stored = JSON.parse(JSON.stringify(entries));
+        const restore = entry => entry && restoredLogger.nativeVersion(entry, entry.type, document);
+        const restored = stored.map(restore);
         restored.forEach(row => row && output.append(row));
-        const [deleted, upload, edited] = restored;
+        const [deleted, upload, edited, fallback] = restored;
         const video = deleted?.querySelector('video');
         const plain = upload?.querySelector('.sample');
         const avatar = deleted?.querySelector('.avatar_fixture');
         const editedImage = edited?.querySelector('.sample');
         check('Serialized entries reconstruct in a fresh logger', restored.every(Boolean));
         check('Media contract on actual video and image', video?.matches('[data-lml-media][data-lml-gif-preview]') && plain?.matches('[data-lml-media]'));
+        check('Captured native GIFV wrapper reconstructs as visible with one video', video?.closest('.videoWrapper_fixture')?.getClientRects().length > 0 && deleted.querySelectorAll('video').length === 1);
+        check('GIFV metadata restores a fallback when native markup is missing', fallback?.querySelector('video[data-lml-gif-preview]')?.getAttribute('src') === embed.video.url);
         check('GIFV has no native controls and is muted, looping and inline', video && !video.controls && video.muted && video.loop && video.playsInline);
-        const filter = node => node ? getComputedStyle(node).filter : undefined;
-        const referencesMatrix = node => {
-            const [, id] = filter(node)?.match(/#([^"')]+)/) ?? [];
-            return !!id && !!document.getElementById(id)?.querySelector('feColorMatrix');
+        const unfiltered = node => node && getComputedStyle(node).filter === 'none';
+        const highlighted = node => {
+            if (!node) return false;
+            const css = getComputedStyle(node);
+            return (css.outlineStyle !== 'none' && parseFloat(css.outlineWidth) > 0) || css.boxShadow !== 'none';
         };
-        check('Idle GIFV and plain upload reference an SVG color matrix', referencesMatrix(video) && referencesMatrix(plain));
-        check('Avatar and edited upload remain unfiltered', filter(avatar) === 'none' && filter(editedImage) === 'none');
+        check('Deleted GIFV and upload remain unfiltered and have an outline or glow', [video, plain].every(node => unfiltered(node) && highlighted(node)));
+        check('Avatar and edited upload remain unfiltered and unhighlighted', [avatar, editedImage].every(node => unfiltered(node) && !highlighted(node)));
+        const anchor = plain?.closest('a');
+        check('Native image anchor retains the approved target URL', anchor?.href === imageURL);
+        const click = node => node?.dispatchEvent(new MouseEvent('click', {bubbles: true, cancelable: true}));
+        let fixturePrevented = false;
+        output.addEventListener('click', event => {
+            fixturePrevented = !event.defaultPrevented;
+            event.preventDefault();
+        }, {once: true});
+        const prevented = click(plain) === false && !fixturePrevented;
+        const item = imageCalls[0]?.items?.[0];
+        check('Image click calls Discord’s native modal export and preserves source and size', prevented && imageCalls.length === 1 && imageCalls[0].location === 'LazyImageZoomable' && item?.type === 'IMAGE' && item.url === imageURL && item.original === imageURL && item.width === 100);
+        check('Unsafe image sources cannot open the native modal', restoredLogger.openImage(plain, 'https://example.com/image.jpg') === false && imageCalls.length === 1);
         const svg = 'data:image/svg+xml,' + encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="100" height="60"><path fill="#204080" d="M0 0h100v60H0z"/></svg>');
         for (const image of output.querySelectorAll('img')) image.src = svg;
-        if (!video) throw new Error('No reconstructed video');
-        const canvas = Object.assign(document.createElement('canvas'), {width: 100, height: 60});
-        const context = canvas.getContext('2d');
-        const paint = () => { context.fillStyle = '#204080'; context.fillRect(0, 0, 100, 60); };
-        paint();
-        const stream = canvas.captureStream(12);
-        const recorder = new MediaRecorder(stream, {mimeType: 'video/webm;codecs=vp8'});
-        const clip = new Promise((resolve, reject) => {
-            recorder.ondataavailable = ({data}) => resolve(data);
-            recorder.onerror = reject;
-        });
-        recorder.start();
-        const timer = setInterval(paint, 80);
-        await new Promise(resolve => setTimeout(resolve, 600));
-        recorder.stop();
-        clearInterval(timer);
-        stream.getTracks().forEach(track => track.stop());
-        video.poster = svg;
-        video.src = URL.createObjectURL(await clip);
-        window.fixture = {checks, check, video, plain, avatar, editedImage, filter, referencesMatrix, ready: true};
+        if (video) video.poster = svg;
+        check('GIF autoplay is enabled when preferred and motion is allowed', video?.autoplay === true);
+        override = {value: false};
+        const hoverVideo = restore(stored[0])?.querySelector('video');
+        const pointer = (node, type) => node?.dispatchEvent(new PointerEvent(type));
+        check('GIF initially stays paused when autoplay is disabled', hoverVideo?.autoplay === false && hoverVideo.paused);
+        pointer(hoverVideo, 'pointerenter');
+        check('Hover starts playback when autoplay is disabled', hoverVideo?.paused === false);
+        pointer(hoverVideo, 'pointerleave');
+        check('Leaving the preview pauses playback', hoverVideo?.paused === true);
+        const gifAttachment = {url: `${cdn}/attachments/1/6/fixture.gif`, filename: 'fixture.gif', width: 100, height: 60};
+        const gifEntry = capture('6', 'GIF upload', {attachments: [gifAttachment]});
+        const gifImage = [...restore(gifEntry).querySelectorAll('[data-lml-media]')].find(node => node.src.includes('.gif'));
+        check('GIF uploads request a still preview with autoplay disabled', gifImage && !new URL(gifImage.src).searchParams.has('animated'));
+        pointer(gifImage, 'pointerenter');
+        check('GIF uploads request an animated preview on hover', gifImage && new URL(gifImage.src).searchParams.get('animated') === 'true');
+        pointer(gifImage, 'pointerleave');
+        check('GIF uploads restore the still preview on exit', gifImage && !new URL(gifImage.src).searchParams.has('animated'));
+        override = undefined;
+        const autoGif = [...restore(gifEntry).querySelectorAll('[data-lml-media]')].find(node => node.src.includes('.gif'));
+        check('GIF uploads request animated media when autoplay is enabled', autoGif && new URL(autoGif.src).searchParams.get('animated') === 'true');
+        reducedMotion = true;
+        const reducedVideo = restore(stored[0])?.querySelector('video');
+        pointer(reducedVideo, 'pointerenter');
+        check('Reduced motion disables autoplay and hover playback', reducedVideo?.autoplay === false && reducedVideo.paused);
+        click(reducedVideo);
+        check('Click can still start playback with reduced motion', reducedVideo?.paused === false);
+        const key = value => reducedVideo?.dispatchEvent(new KeyboardEvent('keydown', {key: value, bubbles: true, cancelable: true}));
+        key(' ');
+        check('Space toggles playback off', reducedVideo?.paused === true);
+        key('Enter');
+        check('Enter toggles playback on', reducedVideo?.paused === false);
+        window.fixture = {checks, check, video, plain, avatar, editedImage, hoverVideo, reducedVideo, ready: true};
     } catch (error) {
         check(String(error), false);
         window.fixture.ready = false;
+    } finally {
+        const failed = checks.filter(check => !check.passed);
+        document.getElementById('result').textContent = failed.length ? `FAIL: ${failed.map(check => check.name).join(', ')}` : `PASS: ${checks.length} media checks`;
     }
 })();
 </script>
