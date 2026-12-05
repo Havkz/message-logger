@@ -1,0 +1,110 @@
+<!doctype html>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; media-src blob:">
+<title>Message Logger synthetic media preview check</title>
+<style>
+body { font: 16px system-ui; margin: 20px; }
+li { list-style: none; margin: 8px 0; }
+video, .sample { display: block; width: 100px; height: 60px; }
+.avatar_fixture { width: 16px; height: 16px; }
+</style>
+<p>Run from a local HTTP server. Hover the video, move away, then click it and press Space or Enter. No Discord connection is used.</p>
+<ul id="previews"></ul>
+<pre id="results" aria-live="polite">Starting…</pre>
+<script>window.module = {exports: null};</script>
+<script src="MessageLogger.plugin.js"></script>
+<script>
+(async () => {
+    const results = document.querySelector('#results');
+    const output = document.querySelector('#previews');
+    const checks = [];
+    function check(name, passed) {
+        checks.push({name, passed: !!passed});
+        results.textContent = checks.map(({name, passed}) => `${passed ? 'PASS' : 'FAIL'} ${name}`).join('\n');
+        return !!passed;
+    }
+    window.fixture = {checks, check};
+    try {
+        const style = document.createElement('style');
+        const rows = new Map();
+        const dispatcher = {_interceptors: [], addInterceptor(fn) { this._interceptors.push(fn); }};
+        window.BdApi = {
+            DOM: {addStyle(_, text) { style.textContent = text; document.head.append(style); }, removeStyle() { style.remove(); }},
+            Data: {load() { return []; }},
+            UI: {showToast(message) { throw new Error(message); }},
+            Patcher: {instead() { return () => {}; }},
+            Webpack: {getModule() { return {}; }, getStore(name) {
+                if (name === 'MessageStore') return {_dispatcher: dispatcher, getMessage: (_, id) => rows.get(id)};
+                if (name === 'ChannelStore') return {getChannel: () => ({name: 'Fixture'})};
+                if (name === 'SelectedChannelStore') return {getChannelId: () => '1'};
+            }}
+        };
+        const logger = new module.exports();
+        await logger.start();
+        const cdn = 'https://cdn.discordapp.com'; // Synthetic allowlisted metadata; CSP blocks all external requests.
+        const imageURL = `${cdn}/attachments/1/2/fixture.png`;
+        const attachment = {url: imageURL, filename: 'fixture.png', content_type: 'image/png', width: 100, height: 60};
+        const embed = {type: 'gifv', video: {url: `${cdn}/attachments/1/3/fixture.webm`, width: 100, height: 60}};
+        const author = {id: '100', username: 'Fixture'};
+        const capture = (id, content, data, edited = false) => {
+            rows.set(id, {id, author, content, ...data});
+            const row = document.createElement('li');
+            row.id = `chat-messages-1-${id}`;
+            row.innerHTML = `<img class="avatar_fixture" src="${cdn}/avatars/100/fixture.png" alt="Avatar">` +
+                (content ? `<div id="message-content-${id}">${content}</div>` : '') +
+                (data.attachments ? `<img class="sample" src="${imageURL}" alt="Upload">` : '');
+            output.append(row);
+            const [entry] = logger.capture(edited ? {type: 'MESSAGE_UPDATE', message: {channel_id: '1', id, content: 'New text'}} :
+                {type: 'MESSAGE_DELETE', channelId: '1', id}, {getMessage: (_, key) => rows.get(key)}, null);
+            row.remove();
+            return entry;
+        };
+        const entries = [capture('2', 'GIFV', {embeds: [embed]}), capture('3', '', {attachments: [attachment]}),
+            capture('4', 'Edited upload', {attachments: [attachment]}, true)];
+        check('Empty-text upload captured', entries[1]?.before === '');
+        const restoredLogger = new module.exports();
+        const restored = JSON.parse(JSON.stringify(entries)).map(entry => entry && restoredLogger.nativeVersion(entry, entry.type, document));
+        restored.forEach(row => row && output.append(row));
+        const [deleted, upload, edited] = restored;
+        const video = deleted?.querySelector('video');
+        const plain = upload?.querySelector('.sample');
+        const avatar = deleted?.querySelector('.avatar_fixture');
+        const editedImage = edited?.querySelector('.sample');
+        check('Serialized entries reconstruct in a fresh logger', restored.every(Boolean));
+        check('Media contract on actual video and image', video?.matches('[data-lml-media][data-lml-gif-preview]') && plain?.matches('[data-lml-media]'));
+        check('GIFV has no native controls and is muted, looping and inline', video && !video.controls && video.muted && video.loop && video.playsInline);
+        const filter = node => node ? getComputedStyle(node).filter : undefined;
+        const referencesMatrix = node => {
+            const [, id] = filter(node)?.match(/#([^"')]+)/) ?? [];
+            return !!id && !!document.getElementById(id)?.querySelector('feColorMatrix');
+        };
+        check('Idle GIFV and plain upload reference an SVG color matrix', referencesMatrix(video) && referencesMatrix(plain));
+        check('Avatar and edited upload remain unfiltered', filter(avatar) === 'none' && filter(editedImage) === 'none');
+        const svg = 'data:image/svg+xml,' + encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="100" height="60"><path fill="#204080" d="M0 0h100v60H0z"/></svg>');
+        for (const image of output.querySelectorAll('img')) image.src = svg;
+        if (!video) throw new Error('No reconstructed video');
+        const canvas = Object.assign(document.createElement('canvas'), {width: 100, height: 60});
+        const context = canvas.getContext('2d');
+        const paint = () => { context.fillStyle = '#204080'; context.fillRect(0, 0, 100, 60); };
+        paint();
+        const stream = canvas.captureStream(12);
+        const recorder = new MediaRecorder(stream, {mimeType: 'video/webm;codecs=vp8'});
+        const clip = new Promise((resolve, reject) => {
+            recorder.ondataavailable = ({data}) => resolve(data);
+            recorder.onerror = reject;
+        });
+        recorder.start();
+        const timer = setInterval(paint, 80);
+        await new Promise(resolve => setTimeout(resolve, 600));
+        recorder.stop();
+        clearInterval(timer);
+        stream.getTracks().forEach(track => track.stop());
+        video.poster = svg;
+        video.src = URL.createObjectURL(await clip);
+        window.fixture = {checks, check, video, plain, avatar, editedImage, filter, referencesMatrix, ready: true};
+    } catch (error) {
+        check(String(error), false);
+        window.fixture.ready = false;
+    }
+})();
+</script>

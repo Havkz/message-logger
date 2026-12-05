@@ -1,7 +1,7 @@
 /**
  * @name Message Logger
  * @author havkz
- * @version 1.5.2
+ * @version 1.5.3
  * @description Local edited/deleted message history in Discord's original layout. No telemetry or external dependencies.
  */
 
@@ -55,20 +55,26 @@ const isGif = value => {
 };
 const proxyUrl = item => [item?.proxyURL, item?.proxyUrl, item?.proxy_url, item?.url].find(value => mediaUrl(value));
 
-function gifMedia(message) {
+function messageMedia(message) {
     const result = [];
     for (const attachment of Array.isArray(message?.attachments) ? message.attachments.slice(0, 20) : []) {
         const url = proxyUrl(attachment);
-        if (url && ((attachment.contentType ?? attachment.content_type) === 'image/gif' || isGif(url) || /\.gif$/i.test(attachment.filename ?? ''))) {
-            result.push({url, width: attachment.width, height: attachment.height});
+        if (!url) continue;
+        const type = attachment.contentType ?? attachment.content_type ?? '';
+        const filename = attachment.filename ?? mediaUrl(url).pathname;
+        const video = /^video\//i.test(type) || /\.(?:mp4|webm|mov)$/i.test(filename);
+        if (video || /^image\//i.test(type) || /\.(?:gif|png|jpe?g|webp|avif|bmp)$/i.test(filename)) {
+            result.push({url, video, width: attachment.width, height: attachment.height, alt: attachment.description});
         }
     }
     for (const embed of Array.isArray(message?.embeds) ? message.embeds.slice(0, 10) : []) {
         const image = embed?.image ?? embed?.thumbnail;
         const poster = proxyUrl(image);
         const video = embed?.type === 'gifv' && proxyUrl(embed.video);
-        if (video) result.push({url: video, video: true, poster, width: embed.video.width, height: embed.video.height});
-        else if (isGif(poster)) result.push({url: poster, width: image.width, height: image.height});
+        if (video) result.push({url: video, video: true, gif: true, poster, width: embed.video.width, height: embed.video.height});
+        else if (poster && (embed.type === 'image' || embed.type === 'gifv' || embed.image || isGif(poster))) {
+            result.push({url: poster, width: image.width, height: image.height});
+        }
     }
     return result;
 }
@@ -171,7 +177,11 @@ const styles = `
 ${LOCAL} { overflow-wrap: anywhere; list-style: none; }
 html [data-lml-deleted], html [data-lml-deleted] * { color: var(--text-danger, var(--status-danger, #f23f42)) !important; -webkit-text-fill-color: currentColor !important; }
 [data-lml-rows] { display: contents; }
-[data-lml-gif] { display: block; max-width: 100%; height: auto; }
+[data-lml-media-fallback] { display: block; max-width: 100%; height: auto; }
+[data-lml-media] { pointer-events: auto !important; }
+[data-lml-native=deleted] [data-lml-media]:not(:hover):not(:focus-visible) { filter: url(#lml-deleted-media-tint) !important; }
+[data-lml-gif-preview] { cursor: pointer; visibility: visible !important; }
+[data-lml-gif-preview]:focus-visible { outline: 2px solid var(--text-link, currentColor); outline-offset: 2px; }
 html [data-lml-native=deleted] [data-lml-content], html [data-lml-native=deleted] [data-lml-content] * { color: var(--text-danger, var(--status-danger, #f23f42)) !important; -webkit-text-fill-color: currentColor !important; }
 html [data-lml-native=edited] [data-lml-content], html [data-lml-native=edited] [data-lml-content] * { color: var(--text-muted, var(--text-secondary, #9da2aa)) !important; -webkit-text-fill-color: currentColor !important; }
 `;
@@ -446,7 +456,7 @@ module.exports = class LocalMessageLogger {
             if (local && marker.confirmed) { this.forgetMessage(channelId, id); continue; }
             if (!message || (edited && (typeof message.content !== 'string' || message.content === incoming.content))) continue;
             const data = message.nativeData ?? messageData(message);
-            const mediaOnly = !edited && !message.content && gifMedia(data).length > 0;
+            const mediaOnly = !edited && !message.content && messageMedia(data).length > 0;
             if (!edited && !message.content && !mediaOnly) continue;
             const rowId = `chat-messages-${channelId}-${id}`;
             const doc = typeof document === 'undefined' ? null : document;
@@ -489,6 +499,18 @@ module.exports = class LocalMessageLogger {
     watchChat(selected) {
         const root = typeof document !== 'undefined' && (document.getElementById('app-mount') || document.body);
         if (!root || !selected?.getChannelId) return;
+        const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+        const filter = document.createElementNS(svg.namespaceURI, 'filter');
+        const matrix = document.createElementNS(svg.namespaceURI, 'feColorMatrix');
+        svg.setAttribute('aria-hidden', 'true');
+        svg.style.cssText = 'position:absolute;width:0;height:0;pointer-events:none';
+        filter.id = 'lml-deleted-media-tint';
+        filter.setAttribute('color-interpolation-filters', 'sRGB');
+        // Blend every visible pixel with 50% red without changing geometry or hit testing.
+        matrix.setAttribute('values', '0.5 0 0 0 0.5  0 0.5 0 0 0  0 0 0.5 0 0  0 0 0 1 0');
+        filter.append(matrix);
+        svg.append(filter);
+        root.before(svg);
         this.renderChat = () => {
             const channelId = selected.getChannelId();
             const list = root.querySelector(CHAT);
@@ -512,6 +534,7 @@ module.exports = class LocalMessageLogger {
         this.stopChat = () => {
             root.removeEventListener('contextmenu', this.openLoggedMessageMenu, true);
             observer.disconnect();
+            svg.remove();
             selected.removeChangeListener?.(this.scheduleChat);
             if (this.frame !== null) cancelAnimationFrame(this.frame);
             this.frame = this.renderChat = null;
@@ -683,7 +706,7 @@ module.exports = class LocalMessageLogger {
         const api = typeof BdApi === 'undefined' ? null : BdApi;
         if (!context || !api?.ReactDOM?.createRoot || !api.ReactDOM.flushSync) return null;
         const cached = this.nativeLayouts.get(entry);
-        const allowMediaOnly = gifMedia(entry.message).length > 0;
+        const allowMediaOnly = messageMedia(entry.message).length > 0;
         if (cached?.compact === context.compact) return restoreLayout(cached.layout, doc, allowMediaOnly);
         if (this.renderBudget <= 0) { this.scheduleChat(); return null; }
         this.renderBudget--;
@@ -733,61 +756,94 @@ module.exports = class LocalMessageLogger {
     }
 
     nativeVersion(entry, type, doc) {
-        const media = gifMedia(entry.message);
+        const media = messageMedia(entry.message);
         const row = restoreLayout(entry.layout, doc, !!media.length) ?? this.renderNative(entry, type, doc);
         if (!row) return null;
-        if (media.length || row.querySelector('video')) this.restoreGifMedia(row, media);
+        this.restoreMedia(row, media);
         row.dataset.lmlNative = type;
         if (typeof entry.authorId === 'string' && /^\d+$/.test(entry.authorId)) row.dataset.userId = entry.authorId;
         return row;
     }
 
-    restoreGifMedia(row, media) {
+    restoreMedia(row, media) {
         const doc = row.ownerDocument;
-        const present = new Set();
         const key = value => {
             const url = mediaUrl(value);
             // Discord generates different preview sizes and signatures for the same asset.
             return url && (/^\/(?:attachments|external)\//.test(url.pathname) ? url.pathname : url.href);
         };
-        const videos = [];
+        const present = new Map();
+        const videos = new Map();
         for (const node of row.querySelectorAll('img[src], video')) {
             const source = node.getAttribute('src') ?? node.querySelector('source[src]')?.getAttribute('src');
             const id = key(source);
             if (!id) continue;
-            present.add(id);
-            if (node.tagName === 'VIDEO') videos.push(node);
+            const video = node.tagName === 'VIDEO';
+            present.set(`${video}:${id}`, node);
+            if (video) videos.set(node, false);
+            if (video || /\/(?:attachments|external)\//.test(mediaUrl(source).pathname) || isGif(source) && node.closest('[class*="imageWrapper_"]')) {
+                node.setAttribute('data-lml-media', '');
+            }
         }
-        for (const {url, video, poster, width, height} of media) {
-            const id = key(url);
-            if (present.has(id)) continue;
+        for (const {url, video = false, gif = false, poster, width, height, alt} of media) {
+            const id = `${video}:${key(url)}`;
+            const existing = present.get(id);
+            if (existing) {
+                existing.setAttribute('data-lml-media', '');
+                if (gif) videos.set(existing, true);
+                if (gif && poster && !existing.hasAttribute('poster')) existing.poster = poster;
+                continue;
+            }
             const node = doc.createElement(video ? 'video' : 'img');
             if (video) {
                 if (poster) node.poster = poster;
-                videos.push(node);
+                videos.set(node, gif);
             } else {
-                node.alt = 'GIF';
+                node.alt = typeof alt === 'string' ? alt.slice(0, 1000) : isGif(url) ? 'GIF' : 'Bild';
                 node.loading = 'lazy';
             }
             if (Number.isFinite(width) && width > 0) {
                 node.width = Math.min(400, width);
                 if (Number.isFinite(height) && height > 0) node.height = Math.min(400, node.width * height / width);
             }
-            node.setAttribute('data-lml-gif', '');
+            node.setAttribute('data-lml-media-fallback', '');
+            node.setAttribute('data-lml-media', '');
             node.src = url;
-            const placeholder = row.querySelector('img[alt="GIF" i]:not([src]), video:not([src]):not(:has(source[src]))');
+            const placeholder = (gif && poster ? present.get(`false:${key(poster)}`) : null) ??
+                ((gif || isGif(url)) ? row.querySelector('img[alt="GIF" i]:not([src])') : null) ??
+                (video ? row.querySelector('video:not([src]):not(:has(source[src]))') : null);
             if (placeholder) placeholder.replaceWith(node);
             else {
                 const body = row.querySelector('[data-lml-content]');
                 if (body && body !== row) body.after(node);
                 else (row.firstElementChild ?? row).append(node);
             }
-            present.add(id);
+            present.set(id, node);
         }
-        for (const video of videos) {
-            video.controls = video.loop = video.muted = video.playsInline = true;
+        for (const [video, gif] of videos) {
+            video.controls = !gif;
             video.preload = 'none';
-            video.setAttribute('aria-label', 'GIF');
+            if (!gif) continue;
+            row.querySelector('img[alt="GIF" i]:not([src])')?.remove();
+            video.loop = video.muted = video.playsInline = true;
+            video.setAttribute('data-lml-gif-preview', '');
+            video.setAttribute('role', 'button');
+            video.setAttribute('aria-label', 'GIF abspielen oder pausieren');
+            video.tabIndex = 0;
+            const play = () => video.play().catch(() => {});
+            if (!doc.defaultView.matchMedia('(prefers-reduced-motion: reduce)').matches) {
+                video.addEventListener('pointerenter', play);
+                video.addEventListener('pointerleave', () => video.pause());
+            }
+            const toggle = event => {
+                event.preventDefault();
+                if (video.paused) play();
+                else video.pause();
+            };
+            video.addEventListener('click', toggle);
+            video.addEventListener('keydown', event => {
+                if (!event.repeat && (event.key === 'Enter' || event.key === ' ')) toggle(event);
+            });
         }
     }
 
