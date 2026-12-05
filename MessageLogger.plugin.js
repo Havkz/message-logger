@@ -1,7 +1,7 @@
 /**
  * @name Message Logger
  * @author havkz
- * @version 1.5.3
+ * @version 1.5.4
  * @description Local edited/deleted message history in Discord's original layout. No telemetry or external dependencies.
  */
 
@@ -412,7 +412,10 @@ module.exports = class LocalMessageLogger {
     }
 
     forgetMessage(channelId, id) {
-        const keep = entry => entry.channelId !== channelId || entry.messageId !== id;
+        this.forgetEntries(entry => entry.channelId !== channelId || entry.messageId !== id);
+    }
+
+    forgetEntries(keep) {
         this.pending = this.pending.filter(keep);
         const entries = this.entries.filter(keep);
         if (entries.length !== this.entries.length) {
@@ -530,9 +533,11 @@ module.exports = class LocalMessageLogger {
         observer.observe(root, {childList: true, subtree: true, characterData: true,
             attributes: true, attributeFilter: ['id', 'data-list-id', 'data-list-item-id']});
         root.addEventListener('contextmenu', this.openLoggedMessageMenu, true);
+        root.addEventListener('click', this.onLoggedMessageClick, true);
         selected.addChangeListener?.(this.scheduleChat);
         this.stopChat = () => {
             root.removeEventListener('contextmenu', this.openLoggedMessageMenu, true);
+            root.removeEventListener('click', this.onLoggedMessageClick, true);
             observer.disconnect();
             svg.remove();
             selected.removeChangeListener?.(this.scheduleChat);
@@ -542,6 +547,23 @@ module.exports = class LocalMessageLogger {
         };
         this.scheduleChat();
     }
+
+    onLoggedMessageClick = event => {
+        if (!this.session || event.defaultPrevented || event.button !== 0 || !event.ctrlKey || event.altKey || event.shiftKey || event.metaKey) return;
+        const entry = event.target?.closest?.('li[data-lml-native]')?.lmlEntry;
+        if (!entry || (!this.pending.includes(entry) && !this.entries.includes(entry))) return;
+        const {Plugins} = BdApi;
+        if (!Plugins?.isEnabled?.('MessageUtilities')) return;
+        const plugin = Plugins.get?.('MessageUtilities');
+        const settings = (plugin?.instance ?? plugin)?.settings;
+        const binding = settings?.bindings?.Delete_Message;
+        if (!settings?.bindingsState?.Delete_Message || binding?.click !== 0 || binding.keycombo?.length !== 1 || binding.keycombo[0] !== 17) return;
+        // MessageUtilities listens on real React messages. A restored copy only exists locally.
+        event.preventDefault();
+        event.stopPropagation();
+        if (entry.type === 'deleted') this.forgetMessage(entry.channelId, entry.messageId);
+        else this.forgetEntries(candidate => candidate !== entry);
+    };
 
     openLoggedMessageMenu = event => {
         const row = event.target?.closest?.('li[data-lml-chat="deleted"]');
@@ -761,6 +783,7 @@ module.exports = class LocalMessageLogger {
         if (!row) return null;
         this.restoreMedia(row, media);
         row.dataset.lmlNative = type;
+        row.lmlEntry = entry;
         if (typeof entry.authorId === 'string' && /^\d+$/.test(entry.authorId)) row.dataset.userId = entry.authorId;
         return row;
     }
