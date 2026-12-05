@@ -1,7 +1,7 @@
 /**
  * @name Message Logger
  * @author havkz
- * @version 1.5.6
+ * @version 1.5.7
  * @description Local edited/deleted message history in Discord's original layout. No telemetry or external dependencies.
  */
 
@@ -183,11 +183,12 @@ html [data-lml-deleted], html [data-lml-deleted] * { color: var(--text-danger, v
 [data-lml-native=deleted] [data-lml-media] {
     box-shadow: 0 0 0 2px #e66a74, 0 0 12px 3px rgba(230, 83, 96, .48);
 }
-[data-lml-native=deleted] [data-lml-media-clip] { overflow: visible !important; }
+[data-lml-native=deleted]:has([data-lml-media]), [data-lml-native=deleted] :has([data-lml-media]) { overflow: visible !important; }
 img[data-lml-media], [data-lml-gif-preview] { cursor: pointer; visibility: visible !important; }
 [data-lml-photo-dialog] { max-width: none; max-height: none; padding: 0; border: 0; background: transparent; overflow: hidden; }
 [data-lml-photo-dialog]::backdrop { background: rgba(0, 0, 0, .85); }
-[data-lml-photo-dialog] img { display: block; max-width: 90vw; max-height: 90vh; object-fit: contain; cursor: zoom-in; }
+[data-lml-photo-dialog] :is(img, video) { display: block; max-width: 90vw; max-height: 90vh; object-fit: contain; }
+[data-lml-photo-dialog] img { cursor: zoom-in; }
 [data-lml-photo-dialog] img[data-zoomed] { transform: scale(2); cursor: zoom-out; }
 [data-lml-photo-dialog] button { position: absolute; z-index: 1; top: 8px; right: 8px; border: 0; border-radius: 6px; padding: 6px 10px; background: #202127; color: white; cursor: pointer; }
 [data-lml-gif-preview] { display: block !important; opacity: 1 !important; }
@@ -306,6 +307,7 @@ module.exports = class LocalMessageLogger {
         this.localDeletes.clear();
         this.stopChat?.();
         this.stopChat = null;
+        clearTimeout(this.imageOpenTimer);
         this.imageDialog?.remove();
         this.imageDialog = null;
         this.recent.clear();
@@ -789,6 +791,7 @@ module.exports = class LocalMessageLogger {
 
     openImage(image, preview, original = preview, width, height) {
         if (!mediaUrl(preview) || !mediaUrl(original)) return false;
+        clearTimeout(this.imageOpenTimer);
         const api = typeof BdApi === 'undefined' ? null : BdApi;
         // Use the same lazy lightbox opener as Discord, so native zoom components and plugin hooks run.
         const animated = isGif(original) || isGif(preview);
@@ -796,10 +799,21 @@ module.exports = class LocalMessageLogger {
             zoomThumbnailPlaceholder: image.currentSrc || preview, alt: image.alt,
             width: width || image.naturalWidth || image.width || undefined, height: height || image.naturalHeight || image.height || undefined,
             animated, srcIsAnimated: animated, trigger: 'CLICK'};
+        const doc = image.ownerDocument;
+        const viewer = '[class*="carouselModal_"], [class*="zoomedMediaFitWrapper_"]';
+        const existing = new Set(doc.querySelectorAll(viewer));
+        const verify = () => {
+            this.imageOpenTimer = setTimeout(() => {
+                if (image.isConnected && ![...doc.querySelectorAll(viewer)].some(node => !existing.has(node))) {
+                    this.showImageDialog(image, original, item.url);
+                }
+            }, 900);
+            return true;
+        };
         try {
             const open = this.openMediaModal ??= api?.Webpack?.getBySource?.('numMediaItems:', 'hasMediaOptions:', 'shouldHideMediaOptions', {searchExports: true});
             if (typeof open === 'function') {
-                if (open({location: 'LazyImageZoomable', startingIndex: 0, items: [item]}) !== false) return true;
+                if (open({location: 'LazyImageZoomable', startingIndex: 0, items: [item]}) !== false) return verify();
             }
         } catch { this.openMediaModal = null; }
         // ImageUtilities exposes another path to Discord's own viewer when its library is already loaded.
@@ -815,6 +829,7 @@ module.exports = class LocalMessageLogger {
                         className: bdfdb.disCNS.modalcarouselmodal + bdfdb.disCNS.imagemodal + bdfdb.disCN.modal,
                         children: api.React.createElement(component, {onClose, location: 'LazyImageZoomable', transitionState: 0, items: [item]})
                     }), true);
+                    return verify();
                 };
                 if (ImageModal && typeof ImageModal !== 'string') { show(); return true; }
                 if (ImageModalOuter && this.session) {
@@ -833,16 +848,22 @@ module.exports = class LocalMessageLogger {
     }
 
     showImageDialog(image, original, preview) {
+        if (!mediaUrl(original)) return false;
+        clearTimeout(this.imageOpenTimer);
         const doc = image.ownerDocument;
         this.imageDialog?.close();
         const dialog = doc.createElement('dialog');
         dialog.setAttribute('data-lml-photo-dialog', '');
         dialog.setAttribute('aria-label', 'Bildansicht');
-        const full = doc.createElement('img');
-        full.alt = image.alt;
+        const video = image.tagName === 'VIDEO';
+        const full = doc.createElement(video ? 'video' : 'img');
+        if (video) {
+            full.poster = image.poster;
+            full.controls = full.autoplay = full.loop = full.muted = full.playsInline = true;
+        } else full.alt = image.alt;
         full.src = original;
-        if (original !== preview) full.addEventListener('error', () => { full.src = preview; }, {once: true});
-        full.addEventListener('click', event => {
+        if (mediaUrl(preview) && original !== preview) full.addEventListener('error', () => { full.src = preview; }, {once: true});
+        if (!video) full.addEventListener('click', event => {
             full.style.transformOrigin = `${event.offsetX}px ${event.offsetY}px`;
             full.toggleAttribute('data-zoomed');
         });
@@ -930,11 +951,7 @@ module.exports = class LocalMessageLogger {
             }
             present.set(id, node);
         }
-        for (const node of [...images.keys(), ...videos.keys()]) {
-            for (let parent = node.parentElement; parent && parent !== row; parent = parent.parentElement) {
-                if (parent.matches(`${MEDIA_WRAPPER}, a`)) parent.setAttribute('data-lml-media-clip', '');
-            }
-        }
+        const openers = new Map();
         for (const [image, {preview, original, width, height}] of images) {
             // Discord can put the clickable link beside the image, rather than wrapping it.
             const enclosingLink = image.closest('a');
@@ -964,19 +981,7 @@ module.exports = class LocalMessageLogger {
                 control.setAttribute('role', 'button');
             }
             const open = () => this.openImage(image, preview, original, width, height);
-            hitArea.addEventListener('click', event => {
-                const target = event.target;
-                const action = target.closest?.('button, [role="button"], video');
-                if (event.button !== 0 || event.ctrlKey || event.altKey || event.metaKey || event.shiftKey ||
-                    action && action !== control && action !== hitArea && hitArea.contains(action) ||
-                    target.closest?.('img[data-lml-media]') && target !== image) return;
-                const link = target.closest?.('a');
-                if (link && link !== anchor && !link.matches('[class*="originalLink_"]')) return;
-                if (open()) {
-                    event.preventDefault();
-                    event.stopPropagation();
-                }
-            }, true);
+            openers.set(image, {control, open});
             control.addEventListener('keydown', event => {
                 if (!event.defaultPrevented && !event.repeat && (event.key === ' ' || event.key === 'Enter' && !anchor?.hasAttribute('href')) && open()) event.preventDefault();
             });
@@ -995,23 +1000,40 @@ module.exports = class LocalMessageLogger {
             video.autoplay = autoPlay;
             video.setAttribute('data-lml-gif-preview', '');
             video.setAttribute('role', 'button');
-            video.setAttribute('aria-label', 'GIF abspielen oder pausieren');
+            video.setAttribute('aria-label', 'GIF öffnen');
             video.tabIndex = 0;
             const play = () => video.play().catch(() => {});
             if (!reducedMotion) {
                 video.addEventListener('pointerenter', play);
                 video.addEventListener('pointerleave', () => { if (!autoPlay) video.pause(); });
             }
-            const toggle = event => {
-                event.preventDefault();
-                if (video.paused) play();
-                else video.pause();
-            };
-            video.addEventListener('click', toggle);
+            const open = () => this.showImageDialog(video, video.currentSrc || video.src || video.querySelector('source[src]')?.src);
+            openers.set(video, {control: video, open});
             video.addEventListener('keydown', event => {
-                if (!event.repeat && (event.key === 'Enter' || event.key === ' ')) toggle(event);
+                if (!event.repeat && (event.key === 'Enter' || event.key === ' ') && open()) event.preventDefault();
             });
         }
+        if (!openers.size) return;
+        // The native thumbnail can have sibling covers that receive the pointer instead of the media.
+        row.addEventListener('click', event => {
+            if (event.button !== 0 || event.ctrlKey || event.altKey || event.metaKey || event.shiftKey) return;
+            const target = event.target;
+            if (target.closest?.('button, [class*="favorite" i]')) return;
+            const link = target.closest?.('a');
+            for (const [node, {control, open}] of openers) {
+                if (!node.isConnected) continue;
+                if (target !== node && !control.contains(target)) {
+                    if (!event.detail || target.closest?.('video') ||
+                        link && !link.matches('[class*="originalLink_"]')) continue;
+                    const {left, top, right, bottom} = node.getBoundingClientRect();
+                    if (event.clientX < left || event.clientX >= right || event.clientY < top || event.clientY >= bottom) continue;
+                }
+                if (!open()) continue;
+                event.preventDefault();
+                event.stopPropagation();
+                break;
+            }
+        }, true);
     }
 
     versionHistory(edits, doc) {

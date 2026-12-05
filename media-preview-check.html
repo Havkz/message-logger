@@ -9,6 +9,8 @@ video, .sample { display: block; width: 100px; height: 60px; }
 .avatar_fixture { width: 16px; height: 16px; }
 .imageWrapper_fixture { position: relative; overflow: hidden; width: 100px; }
 .imageWrapper_fixture .originalLink_fixture { position: absolute; inset: 0; z-index: 1; }
+.unknownClip_fixture { position: relative; overflow: hidden; width: 100px; }
+.cover_fixture { position: absolute; inset: 0; z-index: 2; }
 </style>
 <p>Run from a local HTTP server. The checks use mocked video playback and a mocked photo modal. No Discord connection is used.</p>
 <ul id="previews"></ul>
@@ -70,7 +72,7 @@ video, .sample { display: block; width: 100px; height: 60px; }
             row.innerHTML = `<img class="avatar_fixture" src="${cdn}/avatars/100/fixture.png" alt="Avatar">` +
                 (content ? `<div id="message-content-${id}">${content}</div>` : '') +
                 (id === '2' ? `<div class="videoWrapper_fixture" style="display: none"><video preload="none" src="${embed.video.url}"></video></div>` : '') +
-                (data.attachments ? `<div class="imageWrapper_fixture" role="button"><a class="originalLink_fixture" href="${imageURL}" target="_blank" aria-label="Upload"></a><img class="sample" src="${imageURL}" alt="Upload"></div>` : '');
+                (data.attachments ? `<div class="unknownClip_fixture"><div class="imageWrapper_fixture"><a class="originalLink_fixture" href="${imageURL}" aria-label="Upload"></a><img class="sample" src="${imageURL}" alt="Upload"></div><span class="cover_fixture"></span></div>` : '');
             output.append(row);
             const [entry] = logger.capture(edited ? {type: 'MESSAGE_UPDATE', message: {channel_id: '1', id, content: 'New text'}} :
                 {type: 'MESSAGE_DELETE', channelId: '1', id}, {getMessage: (_, key) => rows.get(key)}, null);
@@ -108,10 +110,12 @@ video, .sample { display: block; width: 100px; height: 60px; }
         const click = node => node?.dispatchEvent(new MouseEvent('click', {bubbles: true, cancelable: true}));
         const rect = plain?.getBoundingClientRect();
         const hit = document.elementFromPoint(rect.x + 10, rect.y + 10);
-        const prevented = click(hit) === false;
+        const prevented = hit?.dispatchEvent(new MouseEvent('click', {bubbles: true, cancelable: true, detail: 1, clientX: rect.x + 10, clientY: rect.y + 10})) === false;
         const item = imageCalls[0]?.items?.[0];
-        check('Click at image coordinates hits the sibling link and opens the native viewer', hit === anchor && prevented && imageCalls.length === 1 && imageCalls[0].location === 'LazyImageZoomable' && item?.type === 'IMAGE' && item.url === imageURL && item.original === imageURL && item.width === 100);
-        check('Outer ring and glow do not shrink the image or get clipped by its wrapper', rect.width === 100 && rect.height === 60 && /0px 0px 0px 2px.*0px 0px 12px 3px/.test(getComputedStyle(plain).boxShadow) && getComputedStyle(plain.parentElement).overflow === 'visible');
+        check('Pointer over a sibling cover outside the media wrapper opens the native viewer', hit?.matches('.cover_fixture') && prevented && imageCalls.length === 1 && imageCalls[0].location === 'LazyImageZoomable' && item?.type === 'IMAGE' && item.url === imageURL && item.original === imageURL && item.width === 100);
+        hit.dispatchEvent(new MouseEvent('click', {bubbles: true, cancelable: true, detail: 1, ctrlKey: true, clientX: rect.x + 10, clientY: rect.y + 10}));
+        check('Ctrl-click on the overlaid thumbnail never opens the viewer', imageCalls.length === 1);
+        check('Outer ring keeps image dimensions and escapes both the native wrapper and unknown clipping ancestor', rect.width === 100 && rect.height === 60 && /0px 0px 0px 2px.*0px 0px 12px 3px/.test(getComputedStyle(plain).boxShadow) && [plain.parentElement, plain.closest('.unknownClip_fixture')].every(node => getComputedStyle(node).overflow === 'visible') && getComputedStyle(editedImage.closest('.unknownClip_fixture')).overflow === 'hidden');
         check('Unsafe image sources cannot open the native modal', restoredLogger.openImage(plain, 'https://example.com/image.jpg') === false && imageCalls.length === 1);
         nativeOpener = () => { throw new Error('Mocked Discord opener failure'); };
         restoredLogger.openMediaModal = null;
@@ -122,6 +126,20 @@ video, .sample { display: block; width: 100px; height: 60px; }
         check('Fallback image can be zoomed', dialog?.querySelector('img')?.hasAttribute('data-zoomed'));
         click(dialog?.querySelector('button'));
         check('Fallback modal can be closed', dialog?.open === false);
+        nativeOpener = () => {};
+        restoredLogger.openMediaModal = null;
+        click(plain);
+        await new Promise(resolve => setTimeout(resolve, 950));
+        check('A silent native opener falls back to the large photo view', restoredLogger.imageDialog?.matches(':modal'));
+        restoredLogger.imageDialog?.close();
+        const nativeModal = document.createElement('div');
+        nativeModal.className = 'carouselModal_fixture';
+        nativeOpener = () => document.body.append(nativeModal);
+        restoredLogger.openMediaModal = null;
+        click(plain);
+        await new Promise(resolve => setTimeout(resolve, 950));
+        check('A visible native modal suppresses the fallback', nativeModal.isConnected && !restoredLogger.imageDialog?.open);
+        nativeModal.remove();
         const svg = 'data:image/svg+xml,' + encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="100" height="60"><path fill="#204080" d="M0 0h100v60H0z"/></svg>');
         for (const image of output.querySelectorAll('img')) image.src = svg;
         if (video) video.poster = svg;
@@ -146,16 +164,21 @@ video, .sample { display: block; width: 100px; height: 60px; }
         const autoGif = [...restore(gifEntry).querySelectorAll('[data-lml-media]')].find(node => node.src.includes('.gif'));
         check('GIF uploads request animated media when autoplay is enabled', autoGif && new URL(autoGif.src).searchParams.get('animated') === 'true');
         reducedMotion = true;
-        const reducedVideo = restore(stored[0])?.querySelector('video');
+        const reducedRow = restore(stored[0]);
+        output.append(reducedRow);
+        const reducedVideo = reducedRow.querySelector('video');
         pointer(reducedVideo, 'pointerenter');
         check('Reduced motion disables autoplay and hover playback', reducedVideo?.autoplay === false && reducedVideo.paused);
         click(reducedVideo);
-        check('Click can still start playback with reduced motion', reducedVideo?.paused === false);
+        check('Click opens GIFV in the large view without starting motion in the preview', restoredLogger.imageDialog?.matches(':modal') && restoredLogger.imageDialog.querySelector('video')?.src === embed.video.url && reducedVideo.paused);
+        restoredLogger.imageDialog?.close();
         const key = value => reducedVideo?.dispatchEvent(new KeyboardEvent('keydown', {key: value, bubbles: true, cancelable: true}));
         key(' ');
-        check('Space toggles playback off', reducedVideo?.paused === true);
+        check('Space opens the large view', restoredLogger.imageDialog?.matches(':modal'));
+        restoredLogger.imageDialog?.close();
         key('Enter');
-        check('Enter toggles playback on', reducedVideo?.paused === false);
+        check('Enter opens the large view', restoredLogger.imageDialog?.matches(':modal'));
+        restoredLogger.imageDialog?.close();
         window.fixture = {checks, check, video, plain, avatar, editedImage, hoverVideo, reducedVideo, ready: true};
     } catch (error) {
         check(String(error), false);
