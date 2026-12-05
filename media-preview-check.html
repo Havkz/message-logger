@@ -7,6 +7,8 @@ body { font: 16px system-ui; margin: 20px; }
 li { list-style: none; margin: 8px 0; }
 video, .sample { display: block; width: 100px; height: 60px; }
 .avatar_fixture { width: 16px; height: 16px; }
+.imageWrapper_fixture { position: relative; overflow: hidden; width: 100px; }
+.imageWrapper_fixture .originalLink_fixture { position: absolute; inset: 0; z-index: 1; }
 </style>
 <p>Run from a local HTTP server. The checks use mocked video playback and a mocked photo modal. No Discord connection is used.</p>
 <ul id="previews"></ul>
@@ -30,6 +32,7 @@ video, .sample { display: block; width: 100px; height: 60px; }
         const rows = new Map();
         const access = {gifAutoPlay: true};
         const imageCalls = [];
+        let nativeOpener = data => imageCalls.push(data);
         let override;
         let reducedMotion = false;
         window.matchMedia = query => ({matches: query === '(prefers-reduced-motion: reduce)' && reducedMotion});
@@ -44,7 +47,7 @@ video, .sample { display: block; width: 100px; height: 60px; }
             UI: {showToast(message) { throw new Error(message); }},
             Patcher: {instead() { return () => {}; }},
             Webpack: {getModule() { return {}; }, getBySource(...markers) {
-                if (markers.includes('hasMediaOptions:')) return data => imageCalls.push(data);
+                if (markers.includes('hasMediaOptions:')) return nativeOpener;
             }, getStore(name) {
                 if (name === 'MessageStore') return {_dispatcher: dispatcher, getMessage: (_, id) => rows.get(id)};
                 if (name === 'ChannelStore') return {getChannel: () => ({name: 'Fixture'})};
@@ -67,7 +70,7 @@ video, .sample { display: block; width: 100px; height: 60px; }
             row.innerHTML = `<img class="avatar_fixture" src="${cdn}/avatars/100/fixture.png" alt="Avatar">` +
                 (content ? `<div id="message-content-${id}">${content}</div>` : '') +
                 (id === '2' ? `<div class="videoWrapper_fixture" style="display: none"><video preload="none" src="${embed.video.url}"></video></div>` : '') +
-                (data.attachments ? `<a class="originalLink_fixture" href="${imageURL}" target="_blank"><img class="sample" src="${imageURL}" alt="Upload"></a>` : '');
+                (data.attachments ? `<div class="imageWrapper_fixture" role="button"><a class="originalLink_fixture" href="${imageURL}" target="_blank" aria-label="Upload"></a><img class="sample" src="${imageURL}" alt="Upload"></div>` : '');
             output.append(row);
             const [entry] = logger.capture(edited ? {type: 'MESSAGE_UPDATE', message: {channel_id: '1', id, content: 'New text'}} :
                 {type: 'MESSAGE_DELETE', channelId: '1', id}, {getMessage: (_, key) => rows.get(key)}, null);
@@ -100,18 +103,25 @@ video, .sample { display: block; width: 100px; height: 60px; }
         };
         check('Deleted GIFV and upload remain unfiltered and have an outline or glow', [video, plain].every(node => unfiltered(node) && highlighted(node)));
         check('Avatar and edited upload remain unfiltered and unhighlighted', [avatar, editedImage].every(node => unfiltered(node) && !highlighted(node)));
-        const anchor = plain?.closest('a');
+        const anchor = upload?.querySelector('a.originalLink_fixture');
         check('Native image anchor retains the approved target URL', anchor?.href === imageURL);
         const click = node => node?.dispatchEvent(new MouseEvent('click', {bubbles: true, cancelable: true}));
-        let fixturePrevented = false;
-        output.addEventListener('click', event => {
-            fixturePrevented = !event.defaultPrevented;
-            event.preventDefault();
-        }, {once: true});
-        const prevented = click(plain) === false && !fixturePrevented;
+        const rect = plain?.getBoundingClientRect();
+        const hit = document.elementFromPoint(rect.x + 10, rect.y + 10);
+        const prevented = click(hit) === false;
         const item = imageCalls[0]?.items?.[0];
-        check('Image click calls Discord’s native modal export and preserves source and size', prevented && imageCalls.length === 1 && imageCalls[0].location === 'LazyImageZoomable' && item?.type === 'IMAGE' && item.url === imageURL && item.original === imageURL && item.width === 100);
+        check('Click at image coordinates hits the sibling link and opens the native viewer', hit === anchor && prevented && imageCalls.length === 1 && imageCalls[0].location === 'LazyImageZoomable' && item?.type === 'IMAGE' && item.url === imageURL && item.original === imageURL && item.width === 100);
+        check('Outer ring and glow do not shrink the image or get clipped by its wrapper', rect.width === 100 && rect.height === 60 && /0px 0px 0px 2px.*0px 0px 12px 3px/.test(getComputedStyle(plain).boxShadow) && getComputedStyle(plain.parentElement).overflow === 'visible');
         check('Unsafe image sources cannot open the native modal', restoredLogger.openImage(plain, 'https://example.com/image.jpg') === false && imageCalls.length === 1);
+        nativeOpener = () => { throw new Error('Mocked Discord opener failure'); };
+        restoredLogger.openMediaModal = null;
+        click(plain);
+        const dialog = document.querySelector('[data-lml-photo-dialog]');
+        check('A broken native opener falls back to a real modal containing the original photo', dialog?.matches(':modal') && dialog.querySelector('img')?.src === imageURL);
+        click(dialog?.querySelector('img'));
+        check('Fallback image can be zoomed', dialog?.querySelector('img')?.hasAttribute('data-zoomed'));
+        click(dialog?.querySelector('button'));
+        check('Fallback modal can be closed', dialog?.open === false);
         const svg = 'data:image/svg+xml,' + encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="100" height="60"><path fill="#204080" d="M0 0h100v60H0z"/></svg>');
         for (const image of output.querySelectorAll('img')) image.src = svg;
         if (video) video.poster = svg;

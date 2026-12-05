@@ -1,7 +1,7 @@
 /**
  * @name Message Logger
  * @author havkz
- * @version 1.5.5
+ * @version 1.5.6
  * @description Local edited/deleted message history in Discord's original layout. No telemetry or external dependencies.
  */
 
@@ -17,6 +17,7 @@ const CONTENT = '[id^="message-content-"]';
 const LOCAL = '[data-lml-chat]';
 const ROW = 'li[id^="chat-messages-"]';
 const NAME = '[class*="username_"]';
+const MEDIA_WRAPPER = '[class*="imageWrapper_"], [class*="videoWrapper_"], [class*="imageContainer_"], [class*="imageContent_"], [class*="clickableWrapper_"]';
 // Discord keeps the native username, timestamp and badges inside an H3 header.
 const TAGS = new Set('li div h1 h2 h3 h4 h5 h6 span strong b em i s u small p pre code blockquote time br a img video source ol ul svg g path circle rect line polyline polygon ellipse defs lineargradient stop'.split(' '));
 const ATTRS = new Set('class title aria-label aria-hidden role datetime dir alt width height viewBox d fill stroke stroke-width stroke-linecap stroke-linejoin points cx cy r x y x1 y1 x2 y2 rx ry offset stop-color data-lml-content data-dm-name-color'.split(' '));
@@ -180,10 +181,15 @@ html [data-lml-deleted], html [data-lml-deleted] * { color: var(--text-danger, v
 [data-lml-media-fallback] { display: block; max-width: 100%; height: auto; }
 [data-lml-media] { pointer-events: auto !important; }
 [data-lml-native=deleted] [data-lml-media] {
-    outline: 1px solid #e66a74; outline-offset: -1px;
-    box-shadow: 0 1px 6px rgba(230, 83, 96, .4);
+    box-shadow: 0 0 0 2px #e66a74, 0 0 12px 3px rgba(230, 83, 96, .48);
 }
+[data-lml-native=deleted] [data-lml-media-clip] { overflow: visible !important; }
 img[data-lml-media], [data-lml-gif-preview] { cursor: pointer; visibility: visible !important; }
+[data-lml-photo-dialog] { max-width: none; max-height: none; padding: 0; border: 0; background: transparent; overflow: hidden; }
+[data-lml-photo-dialog]::backdrop { background: rgba(0, 0, 0, .85); }
+[data-lml-photo-dialog] img { display: block; max-width: 90vw; max-height: 90vh; object-fit: contain; cursor: zoom-in; }
+[data-lml-photo-dialog] img[data-zoomed] { transform: scale(2); cursor: zoom-out; }
+[data-lml-photo-dialog] button { position: absolute; z-index: 1; top: 8px; right: 8px; border: 0; border-radius: 6px; padding: 6px 10px; background: #202127; color: white; cursor: pointer; }
 [data-lml-gif-preview] { display: block !important; opacity: 1 !important; }
 [data-lml-native] [data-lml-media]:focus-visible, [data-lml-native] a:focus-visible > [data-lml-media] { outline: 2px solid var(--text-link, currentColor); outline-offset: 2px; }
 html [data-lml-native=deleted] [data-lml-content], html [data-lml-native=deleted] [data-lml-content] * { color: var(--text-danger, var(--status-danger, #f23f42)) !important; -webkit-text-fill-color: currentColor !important; }
@@ -300,6 +306,8 @@ module.exports = class LocalMessageLogger {
         this.localDeletes.clear();
         this.stopChat?.();
         this.stopChat = null;
+        this.imageDialog?.remove();
+        this.imageDialog = null;
         this.recent.clear();
         this.nativeContext = null;
         this.nativeModules = undefined;
@@ -783,13 +791,74 @@ module.exports = class LocalMessageLogger {
         if (!mediaUrl(preview) || !mediaUrl(original)) return false;
         const api = typeof BdApi === 'undefined' ? null : BdApi;
         // Use the same lazy lightbox opener as Discord, so native zoom components and plugin hooks run.
-        const open = this.openMediaModal ??= api?.Webpack?.getBySource?.('numMediaItems:', 'hasMediaOptions:', 'shouldHideMediaOptions', {searchExports: true});
-        if (typeof open !== 'function') return false;
         const animated = isGif(original) || isGif(preview);
-        open({location: 'LazyImageZoomable', startingIndex: 0, items: [{type: 'IMAGE',
-            url: preview, original, zoomThumbnailPlaceholder: image.currentSrc || preview, alt: image.alt,
+        const item = {type: 'IMAGE', url: mediaUrl(image.currentSrc)?.href ?? preview, original,
+            zoomThumbnailPlaceholder: image.currentSrc || preview, alt: image.alt,
             width: width || image.naturalWidth || image.width || undefined, height: height || image.naturalHeight || image.height || undefined,
-            animated, srcIsAnimated: animated, trigger: 'CLICK'}]});
+            animated, srcIsAnimated: animated, trigger: 'CLICK'};
+        try {
+            const open = this.openMediaModal ??= api?.Webpack?.getBySource?.('numMediaItems:', 'hasMediaOptions:', 'shouldHideMediaOptions', {searchExports: true});
+            if (typeof open === 'function') {
+                if (open({location: 'LazyImageZoomable', startingIndex: 0, items: [item]}) !== false) return true;
+            }
+        } catch { this.openMediaModal = null; }
+        // ImageUtilities exposes another path to Discord's own viewer when its library is already loaded.
+        const library = image.ownerDocument.defaultView.BDFDB_Global;
+        if (library?.loaded) {
+            try {
+                const [, bdfdb] = library.PluginUtils.buildPlugin();
+                const {ImageModal, ImageModalOuter} = bdfdb.LibraryComponents;
+                const show = () => {
+                    const component = bdfdb.LibraryComponents.ImageModal;
+                    if (!component || typeof component === 'string') return this.showImageDialog(image, original, item.url);
+                    bdfdb.LibraryModules.ModalUtils.openModal(({onClose}) => api.React.createElement('div', {
+                        className: bdfdb.disCNS.modalcarouselmodal + bdfdb.disCNS.imagemodal + bdfdb.disCN.modal,
+                        children: api.React.createElement(component, {onClose, location: 'LazyImageZoomable', transitionState: 0, items: [item]})
+                    }), true);
+                };
+                if (ImageModal && typeof ImageModal !== 'string') { show(); return true; }
+                if (ImageModalOuter && this.session) {
+                    const session = this.session;
+                    bdfdb.ModuleUtils.lazyLoadModuleImports(ImageModalOuter).then(() => {
+                        if (this.session === session && image.isConnected) show();
+                    }).catch(() => {
+                        if (this.session === session && image.isConnected) this.showImageDialog(image, original, item.url);
+                    });
+                    return true;
+                }
+            } catch { /* The optional library is not available. */ }
+        }
+        // A Discord update can move the private lightbox export. Keep the photo usable without it.
+        return this.showImageDialog(image, original, item.url);
+    }
+
+    showImageDialog(image, original, preview) {
+        const doc = image.ownerDocument;
+        this.imageDialog?.close();
+        const dialog = doc.createElement('dialog');
+        dialog.setAttribute('data-lml-photo-dialog', '');
+        dialog.setAttribute('aria-label', 'Bildansicht');
+        const full = doc.createElement('img');
+        full.alt = image.alt;
+        full.src = original;
+        if (original !== preview) full.addEventListener('error', () => { full.src = preview; }, {once: true});
+        full.addEventListener('click', event => {
+            full.style.transformOrigin = `${event.offsetX}px ${event.offsetY}px`;
+            full.toggleAttribute('data-zoomed');
+        });
+        const close = doc.createElement('button');
+        close.type = 'button';
+        close.textContent = 'Schließen';
+        close.addEventListener('click', () => dialog.close());
+        dialog.addEventListener('click', event => { if (event.target === dialog) dialog.close(); });
+        dialog.addEventListener('close', () => {
+            dialog.remove();
+            if (this.imageDialog === dialog) this.imageDialog = null;
+        }, {once: true});
+        dialog.append(full, close);
+        doc.body.append(dialog);
+        dialog.showModal();
+        this.imageDialog = dialog;
         return true;
     }
 
@@ -861,9 +930,18 @@ module.exports = class LocalMessageLogger {
             }
             present.set(id, node);
         }
+        for (const node of [...images.keys(), ...videos.keys()]) {
+            for (let parent = node.parentElement; parent && parent !== row; parent = parent.parentElement) {
+                if (parent.matches(`${MEDIA_WRAPPER}, a`)) parent.setAttribute('data-lml-media-clip', '');
+            }
+        }
         for (const [image, {preview, original, width, height}] of images) {
-            const anchor = image.closest('a');
+            // Discord can put the clickable link beside the image, rather than wrapping it.
+            const enclosingLink = image.closest('a');
+            const wrapper = (enclosingLink ?? image).closest(MEDIA_WRAPPER);
+            const anchor = enclosingLink ?? wrapper?.querySelector(':scope > a[class*="originalLink_"]');
             const control = anchor ?? image;
+            const hitArea = wrapper ?? control;
             if (isGif(original) || isGif(preview)) {
                 const animated = mediaUrl(isGif(preview) ? preview : original);
                 if (animated.hostname === 'cdn.discordapp.com' && animated.pathname.startsWith('/attachments/')) animated.hostname = 'media.discordapp.net';
@@ -875,10 +953,10 @@ module.exports = class LocalMessageLogger {
                 if (!autoPlay && !reducedMotion) {
                     const play = () => { image.src = animated.href; };
                     const pause = () => { image.src = still.href; };
-                    control.addEventListener('pointerenter', play);
-                    control.addEventListener('pointerleave', pause);
-                    control.addEventListener('focus', play);
-                    control.addEventListener('blur', pause);
+                    hitArea.addEventListener('pointerenter', play);
+                    hitArea.addEventListener('pointerleave', pause);
+                    hitArea.addEventListener('focusin', play);
+                    hitArea.addEventListener('focusout', pause);
                 }
             }
             if (!anchor?.hasAttribute('href')) {
@@ -886,9 +964,19 @@ module.exports = class LocalMessageLogger {
                 control.setAttribute('role', 'button');
             }
             const open = () => this.openImage(image, preview, original, width, height);
-            control.addEventListener('click', event => {
-                if (!event.defaultPrevented && !event.ctrlKey && !event.altKey && !event.metaKey && !event.shiftKey && open()) event.preventDefault();
-            });
+            hitArea.addEventListener('click', event => {
+                const target = event.target;
+                const action = target.closest?.('button, [role="button"], video');
+                if (event.button !== 0 || event.ctrlKey || event.altKey || event.metaKey || event.shiftKey ||
+                    action && action !== control && action !== hitArea && hitArea.contains(action) ||
+                    target.closest?.('img[data-lml-media]') && target !== image) return;
+                const link = target.closest?.('a');
+                if (link && link !== anchor && !link.matches('[class*="originalLink_"]')) return;
+                if (open()) {
+                    event.preventDefault();
+                    event.stopPropagation();
+                }
+            }, true);
             control.addEventListener('keydown', event => {
                 if (!event.defaultPrevented && !event.repeat && (event.key === ' ' || event.key === 'Enter' && !anchor?.hasAttribute('href')) && open()) event.preventDefault();
             });
