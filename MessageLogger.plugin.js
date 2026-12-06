@@ -1,7 +1,7 @@
 /**
  * @name Message Logger
  * @author havkz
- * @version 1.5.7
+ * @version 1.5.8
  * @description Local edited/deleted message history in Discord's original layout. No telemetry or external dependencies.
  */
 
@@ -18,6 +18,7 @@ const LOCAL = '[data-lml-chat]';
 const ROW = 'li[id^="chat-messages-"]';
 const NAME = '[class*="username_"]';
 const MEDIA_WRAPPER = '[class*="imageWrapper_"], [class*="videoWrapper_"], [class*="imageContainer_"], [class*="imageContent_"], [class*="clickableWrapper_"]';
+let mediaFrameId = 0;
 // Discord keeps the native username, timestamp and badges inside an H3 header.
 const TAGS = new Set('li div h1 h2 h3 h4 h5 h6 span strong b em i s u small p pre code blockquote time br a img video source ol ul svg g path circle rect line polyline polygon ellipse defs lineargradient stop'.split(' '));
 const ATTRS = new Set('class title aria-label aria-hidden role datetime dir alt width height viewBox d fill stroke stroke-width stroke-linecap stroke-linejoin points cx cy r x y x1 y1 x2 y2 rx ry offset stop-color data-lml-content data-dm-name-color'.split(' '));
@@ -184,6 +185,15 @@ html [data-lml-deleted], html [data-lml-deleted] * { color: var(--text-danger, v
     box-shadow: 0 0 0 2px #e66a74, 0 0 12px 3px rgba(230, 83, 96, .48);
 }
 [data-lml-native=deleted]:has([data-lml-media]), [data-lml-native=deleted] :has([data-lml-media]) { overflow: visible !important; }
+@supports (top: anchor(top)) {
+    [data-lml-native=deleted] [data-lml-media-framed] { box-shadow: none; }
+    [data-lml-media-frame] {
+        position: absolute; z-index: 3; pointer-events: none;
+        inset: anchor(top) anchor(right) anchor(bottom) anchor(left);
+        border-radius: 4px;
+        box-shadow: 0 0 0 2px #e66a74, 0 0 12px 3px rgba(230, 83, 96, .48);
+    }
+}
 img[data-lml-media], [data-lml-gif-preview] { cursor: pointer; visibility: visible !important; }
 [data-lml-photo-dialog] { max-width: none; max-height: none; padding: 0; border: 0; background: transparent; overflow: hidden; }
 [data-lml-photo-dialog]::backdrop { background: rgba(0, 0, 0, .85); }
@@ -784,6 +794,19 @@ module.exports = class LocalMessageLogger {
         if (!row) return null;
         this.restoreMedia(row, media);
         row.dataset.lmlNative = type;
+        if (type === 'deleted' && doc.defaultView.CSS?.supports('top', 'anchor(top)')) {
+            // Paint above thumbnail covers and outside their clipping and stacking contexts.
+            for (const node of row.querySelectorAll('[data-lml-media]')) {
+                const anchor = `--lml-media-${++mediaFrameId}`;
+                node.style.setProperty('anchor-name', anchor);
+                node.setAttribute('data-lml-media-framed', '');
+                const frame = doc.createElement('span');
+                frame.setAttribute('data-lml-media-frame', '');
+                frame.setAttribute('aria-hidden', 'true');
+                frame.style.setProperty('position-anchor', anchor);
+                row.append(frame);
+            }
+        }
         row.lmlEntry = entry;
         if (typeof entry.authorId === 'string' && /^\d+$/.test(entry.authorId)) row.dataset.userId = entry.authorId;
         return row;

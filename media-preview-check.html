@@ -9,7 +9,7 @@ video, .sample { display: block; width: 100px; height: 60px; }
 .avatar_fixture { width: 16px; height: 16px; }
 .imageWrapper_fixture { position: relative; overflow: hidden; width: 100px; }
 .imageWrapper_fixture .originalLink_fixture { position: absolute; inset: 0; z-index: 1; }
-.unknownClip_fixture { position: relative; overflow: hidden; width: 100px; }
+.unknownClip_fixture { position: relative; overflow: hidden; contain: paint; width: 100px; }
 .cover_fixture { position: absolute; inset: 0; z-index: 2; }
 </style>
 <p>Run from a local HTTP server. The checks use mocked video playback and a mocked photo modal. No Discord connection is used.</p>
@@ -103,7 +103,8 @@ video, .sample { display: block; width: 100px; height: 60px; }
             const css = getComputedStyle(node);
             return (css.outlineStyle !== 'none' && parseFloat(css.outlineWidth) > 0) || css.boxShadow !== 'none';
         };
-        check('Deleted GIFV and upload remain unfiltered and have an outline or glow', [video, plain].every(node => unfiltered(node) && highlighted(node)));
+        const frameFor = node => node?.closest('li')?.querySelector('[data-lml-media-frame]');
+        check('Deleted GIFV and upload remain unfiltered and have an outline or glow', [video, plain].every(node => unfiltered(node) && highlighted(frameFor(node))));
         check('Avatar and edited upload remain unfiltered and unhighlighted', [avatar, editedImage].every(node => unfiltered(node) && !highlighted(node)));
         const anchor = upload?.querySelector('a.originalLink_fixture');
         check('Native image anchor retains the approved target URL', anchor?.href === imageURL);
@@ -115,7 +116,10 @@ video, .sample { display: block; width: 100px; height: 60px; }
         check('Pointer over a sibling cover outside the media wrapper opens the native viewer', hit?.matches('.cover_fixture') && prevented && imageCalls.length === 1 && imageCalls[0].location === 'LazyImageZoomable' && item?.type === 'IMAGE' && item.url === imageURL && item.original === imageURL && item.width === 100);
         hit.dispatchEvent(new MouseEvent('click', {bubbles: true, cancelable: true, detail: 1, ctrlKey: true, clientX: rect.x + 10, clientY: rect.y + 10}));
         check('Ctrl-click on the overlaid thumbnail never opens the viewer', imageCalls.length === 1);
-        check('Outer ring keeps image dimensions and escapes both the native wrapper and unknown clipping ancestor', rect.width === 100 && rect.height === 60 && /0px 0px 0px 2px.*0px 0px 12px 3px/.test(getComputedStyle(plain).boxShadow) && [plain.parentElement, plain.closest('.unknownClip_fixture')].every(node => getComputedStyle(node).overflow === 'visible') && getComputedStyle(editedImage.closest('.unknownClip_fixture')).overflow === 'hidden');
+        const frame = frameFor(plain);
+        const frameRect = frame?.getBoundingClientRect();
+        check('Frame matches all four media edges without shrinking the preview', rect.width === 100 && rect.height === 60 && ['top', 'left', 'bottom', 'right'].every(edge => Math.abs(rect[edge] - frameRect?.[edge]) < .5));
+        check('Frame is painted above the cover and outside the clipping ancestor', frame?.parentElement === upload && !plain.closest('.unknownClip_fixture').contains(frame) && getComputedStyle(frame).pointerEvents === 'none' && /0px 0px 0px 2px.*0px 0px 12px 3px/.test(getComputedStyle(frame).boxShadow));
         check('Unsafe image sources cannot open the native modal', restoredLogger.openImage(plain, 'https://example.com/image.jpg') === false && imageCalls.length === 1);
         nativeOpener = () => { throw new Error('Mocked Discord opener failure'); };
         restoredLogger.openMediaModal = null;
