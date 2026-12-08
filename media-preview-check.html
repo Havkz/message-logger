@@ -85,21 +85,30 @@ video, .sample { display: block; width: 100px; height: 60px; }
             '<div class="reactionInner_fixture"><div class="emoji" role="img" aria-label="party" style="background-image:url(https://cdn.discordapp.com/emojis/123456789012345678.webp)"></div><span>2</span></div>' +
             '<div class="emoji" role="img" style="background-image:url(https://example.com/unsafe.svg)"></div>',
             {reactions: [{emoji: {name: '👍'}}, {emoji: {id: '123456789012345678', name: 'party'}}]});
+        const missingIconEntry = capture('8', '<div class="reaction_fixture"><span class="reactionCount_fixture">1</span></div>', {reactions: [{emoji: {name: '❤️'}}]});
         check('Empty-text upload captured', entries[1]?.before === '');
         const restoredLogger = new module.exports();
         const stored = JSON.parse(JSON.stringify(entries));
         const restore = entry => entry && restoredLogger.nativeVersion(entry, entry.type, document);
         const reactionSnapshot = JSON.parse(JSON.stringify(reactionEntry));
         const reactionRow = restore(reactionSnapshot);
-        const [thumb, custom, unsafe] = reactionRow.querySelectorAll('.emoji');
-        check('Standard and custom reaction graphics survive snapshot serialization without changing counts', thumb.style.backgroundImage.includes('discord.com/assets/thumb.svg') && custom.style.backgroundImage.includes('/emojis/123456789012345678.webp') && [...reactionRow.querySelectorAll('[class*="reactionInner_"] span')].map(node => node.textContent).join(',') === '3,2');
+        const [thumb, custom] = reactionRow.querySelectorAll('img.lml-reaction-emoji');
+        const unsafe = reactionRow.querySelector('.emoji');
+        check('Standard and custom reaction graphics restore as real images without changing counts', thumb?.src.includes('discord.com/assets/thumb.svg') && custom?.src.includes('/emojis/123456789012345678.webp') && [...reactionRow.querySelectorAll('[class*="reactionInner_"] span')].map(node => node.textContent).join(',') === '3,2');
         const stripBackgrounds = node => {
             if (node?.textStyles) delete node.textStyles['background-image'];
             node?.children?.forEach(stripBackgrounds);
         };
         stripBackgrounds(reactionSnapshot.layout);
-        const [oldThumb, oldCustom] = restore(reactionSnapshot).querySelectorAll('.emoji');
-        check('Old snapshots recover Unicode and custom reactions from saved metadata', oldThumb.textContent === '👍' && oldCustom.style.backgroundImage.includes('/emojis/123456789012345678.webp'));
+        const [oldThumb, oldCustom] = restore(reactionSnapshot).querySelectorAll('.lml-reaction-emoji');
+        check('Old snapshots recover Unicode and custom reactions from saved metadata', oldThumb?.textContent === '👍' && oldCustom?.src.includes('/emojis/123456789012345678.webp'));
+        const missingRow = restore(JSON.parse(JSON.stringify(missingIconEntry)));
+        output.append(missingRow);
+        const missingCount = missingRow.querySelector('.reactionCount_fixture');
+        check('A count-only badge with no inner wrapper gets a visible emoji without changing the count', missingCount.textContent === '1' && missingCount.previousElementSibling?.textContent === '❤️' && missingCount.previousElementSibling?.getBoundingClientRect().width === 16);
+        missingRow.remove();
+        thumb?.dispatchEvent(new Event('error'));
+        check('Unavailable standard artwork falls back to the original emoji character', reactionRow.querySelector('span.lml-reaction-emoji')?.textContent === '👍');
         check('Untrusted emoji backgrounds are not restored', !unsafe.style.backgroundImage);
         const restored = stored.map(restore);
         restored.forEach(row => row && output.append(row));

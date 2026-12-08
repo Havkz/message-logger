@@ -1,7 +1,7 @@
 /**
  * @name Message Logger
  * @author havkz
- * @version 1.5.9
+ * @version 1.5.10
  * @description Local edited/deleted message history in Discord's original layout. No telemetry or external dependencies.
  */
 
@@ -17,6 +17,8 @@ const CONTENT = '[id^="message-content-"]';
 const LOCAL = '[data-lml-chat]';
 const ROW = 'li[id^="chat-messages-"]';
 const NAME = '[class*="username_"]';
+const REACTION_COUNT = ':is([class^="reactionCount_"], [class*=" reactionCount_"], [class*="reactionInner_"] > span:last-child:not(.emoji))';
+const EMOJI = '.emoji, [data-type="emoji"]';
 const MEDIA_WRAPPER = '[class*="imageWrapper_"], [class*="videoWrapper_"], [class*="imageContainer_"], [class*="imageContent_"], [class*="clickableWrapper_"]';
 let mediaFrameId = 0;
 // Discord keeps the native username, timestamp and badges inside an H3 header.
@@ -110,6 +112,10 @@ function copyLayout(row, content) {
         if (node.nodeType !== 1 || !TAGS.has(node.localName.toLowerCase()) || node.matches(`${LOCAL}, [class*="buttonContainer_"], [class*="buttons_"]`)) return null;
         const attrs = {};
         for (const {name, value} of node.attributes) if (safeAttribute(name, value)) {attrs[name] = value; size += value.length;}
+        if (node.matches('img') && node.matches(EMOJI) && !attrs.src) {
+            const source = node.currentSrc || node.src;
+            if (safeAttribute('src', source)) { attrs.src = source; size += source.length; }
+        }
         if (size > 24000) { overflow = true; return null; }
         if (node === content) attrs['data-lml-content'] = '';
         const textStyles = {};
@@ -196,6 +202,7 @@ function restoreLayout(layout, doc, allowMediaOnly = false) {
 }
 
 const styles = `
+.lml-reaction-emoji { display: inline-block !important; flex: 0 0 16px; width: 16px; height: 16px; vertical-align: middle; object-fit: contain; font: 16px/1 'Segoe UI Emoji', 'Apple Color Emoji', 'Noto Color Emoji', sans-serif; -webkit-text-fill-color: initial; }
 .local-message-logger { color: var(--text-normal, var(--text-default)); }
 .local-message-logger p { margin: 0 0 12px; }
 .local-message-logger button { padding: 6px 12px; border: 1px solid var(--border-subtle); border-radius: 6px; background: var(--background-mod-subtle); color: inherit; cursor: pointer; }
@@ -818,21 +825,7 @@ module.exports = class LocalMessageLogger {
         const row = restoreLayout(entry.layout, doc, !!media.length) ?? this.renderNative(entry, type, doc);
         if (!row) return null;
         this.restoreMedia(row, media);
-        const reactions = entry.message?.reactions;
-        if (Array.isArray(reactions) && reactions.length) {
-            const icons = row.querySelectorAll('[class*="reactionInner_"] .emoji');
-            if (icons.length === reactions.length) icons.forEach((icon, index) => {
-                if (icon.style.backgroundImage || icon.getAttribute('src') || icon.textContent) return;
-                const label = icon.getAttribute('aria-label')?.replace(/^:|:$/g, '');
-                const emoji = reactions.find(reaction => typeof reaction?.emoji?.name === 'string' && reaction.emoji.name === label)?.emoji ?? reactions[index]?.emoji;
-                if (typeof emoji?.id === 'string' && /^\d{17,20}$/.test(emoji.id)) {
-                    Object.assign(icon.style, {backgroundImage: `url("https://cdn.discordapp.com/emojis/${emoji.id}.webp?size=32")`,
-                        backgroundSize: 'contain', backgroundRepeat: 'no-repeat', backgroundPosition: 'center'});
-                } else if (typeof emoji?.name === 'string' && /\p{Emoji_Presentation}|\uFE0F|\u20E3/u.test(emoji.name)) {
-                    icon.textContent = emoji.name;
-                }
-            });
-        }
+        this.restoreReactions(row, entry.message?.reactions);
         row.dataset.lmlNative = type;
         if (type === 'deleted' && doc.defaultView.CSS?.supports('top', 'anchor(top)')) {
             // Paint above thumbnail covers and outside their clipping and stacking contexts.
@@ -850,6 +843,40 @@ module.exports = class LocalMessageLogger {
         row.lmlEntry = entry;
         if (typeof entry.authorId === 'string' && /^\d+$/.test(entry.authorId)) row.dataset.userId = entry.authorId;
         return row;
+    }
+
+    restoreReactions(row, reactions) {
+        const doc = row.ownerDocument;
+        // The count survives sanitization even when Discord's emoji node does not.
+        const counts = row.querySelectorAll(REACTION_COUNT);
+        counts.forEach((count, index) => {
+            const badge = count.closest('[class*="reactionInner_"]') ?? count.parentElement;
+            const icon = badge.querySelector(EMOJI) ?? badge.querySelector('[role="img"]');
+            const label = icon?.getAttribute('aria-label') || icon?.getAttribute('alt') || icon?.textContent;
+            const named = label && Array.isArray(reactions) && reactions.find(item => item?.emoji?.name === label.replace(/^:|:$/g, ''));
+            const emoji = named?.emoji ?? (counts.length === reactions?.length ? reactions[index]?.emoji : null);
+            const name = emoji?.name || label || '';
+            const unicode = typeof name === 'string' && name.length <= 64 && /\p{Emoji_Presentation}|\p{Extended_Pictographic}|\u20E3/u.test(name);
+            const background = emojiBackground(icon?.style.backgroundImage);
+            const source = icon?.getAttribute('src') || background?.slice(5, -2) ||
+                (typeof emoji?.id === 'string' && /^\d{17,20}$/.test(emoji.id) ? `https://cdn.discordapp.com/emojis/${emoji.id}.webp?size=32` : null);
+            if (!source && !unicode) return;
+            const makeText = () => {
+                const text = doc.createElement('span');
+                text.className = 'lml-reaction-emoji';
+                text.textContent = name;
+                return text;
+            };
+            const visible = source ? doc.createElement('img') : makeText();
+            if (source) {
+                visible.className = 'lml-reaction-emoji';
+                visible.alt = name;
+                if (unicode) visible.addEventListener('error', () => visible.replaceWith(makeText()), {once: true});
+                visible.src = source;
+            }
+            if (icon) icon.replaceWith(visible);
+            else count.before(visible);
+        });
     }
 
     openImage(image, preview, original = preview, width, height) {
