@@ -1,7 +1,7 @@
 /**
  * @name Message Logger
  * @author havkz
- * @version 1.5.8
+ * @version 1.5.9
  * @description Local edited/deleted message history in Discord's original layout. No telemetry or external dependencies.
  */
 
@@ -88,6 +88,15 @@ function safeAttribute(name, value) {
     return (name === 'src' || name === 'poster') && !!mediaUrl(value);
 }
 
+function emojiBackground(value) {
+    if (typeof value !== 'string' || value.length > 400) return;
+    const source = /^url\(["']?([^"'()]+)["']?\)$/.exec(value)?.[1];
+    if (!source) return;
+    const url = mediaUrl(source.startsWith('/assets/') ? `https://discord.com${source}` : source);
+    if (url && ((url.hostname === 'discord.com' && /^\/assets\/[\w.-]+\.(?:svg|png|webp)$/i.test(url.pathname)) ||
+        /^\/emojis\/\d+\.(?:png|webp|gif)$/i.test(url.pathname))) return `url("${url.href}")`;
+}
+
 // Store a bounded, inert DOM description, never HTML or React objects.
 function copyLayout(row, content) {
     let nodes = 0, size = 0, overflow = false;
@@ -104,6 +113,13 @@ function copyLayout(row, content) {
         if (size > 24000) { overflow = true; return null; }
         if (node === content) attrs['data-lml-content'] = '';
         const textStyles = {};
+        if (node.matches('.emoji[role="img"]')) {
+            const background = emojiBackground(node.style.backgroundImage);
+            if (background) {
+                textStyles['background-image'] = background;
+                size += background.length;
+            }
+        }
         for (const property of node.style) if (TEXT_STYLES.has(property)) {
             const value = node.style.getPropertyValue(property);
             if (value.length < 400) {textStyles[property] = value; size += value.length;}
@@ -148,6 +164,15 @@ function restoreLayout(layout, doc, allowMediaOnly = false) {
             node.setAttribute(name, value);
         }
         for (const [property, value] of Object.entries(data.textStyles ?? {})) {
+            if (property === 'background-image' && node.matches('.emoji[role="img"]')) {
+                const background = emojiBackground(value);
+                if (background) {
+                    size += background.length;
+                    if (size > 24000) {overflow = true; return null;}
+                    Object.assign(node.style, {backgroundImage: background, backgroundSize: 'contain', backgroundRepeat: 'no-repeat', backgroundPosition: 'center'});
+                }
+                continue;
+            }
             if (TEXT_STYLES.has(property) && typeof value === 'string' && value.length < 400) {
                 size += value.length;
                 if (size > 24000) {overflow = true; return null;}
@@ -793,6 +818,21 @@ module.exports = class LocalMessageLogger {
         const row = restoreLayout(entry.layout, doc, !!media.length) ?? this.renderNative(entry, type, doc);
         if (!row) return null;
         this.restoreMedia(row, media);
+        const reactions = entry.message?.reactions;
+        if (Array.isArray(reactions) && reactions.length) {
+            const icons = row.querySelectorAll('[class*="reactionInner_"] .emoji');
+            if (icons.length === reactions.length) icons.forEach((icon, index) => {
+                if (icon.style.backgroundImage || icon.getAttribute('src') || icon.textContent) return;
+                const label = icon.getAttribute('aria-label')?.replace(/^:|:$/g, '');
+                const emoji = reactions.find(reaction => typeof reaction?.emoji?.name === 'string' && reaction.emoji.name === label)?.emoji ?? reactions[index]?.emoji;
+                if (typeof emoji?.id === 'string' && /^\d{17,20}$/.test(emoji.id)) {
+                    Object.assign(icon.style, {backgroundImage: `url("https://cdn.discordapp.com/emojis/${emoji.id}.webp?size=32")`,
+                        backgroundSize: 'contain', backgroundRepeat: 'no-repeat', backgroundPosition: 'center'});
+                } else if (typeof emoji?.name === 'string' && /\p{Emoji_Presentation}|\uFE0F|\u20E3/u.test(emoji.name)) {
+                    icon.textContent = emoji.name;
+                }
+            });
+        }
         row.dataset.lmlNative = type;
         if (type === 'deleted' && doc.defaultView.CSS?.supports('top', 'anchor(top)')) {
             // Paint above thumbnail covers and outside their clipping and stacking contexts.

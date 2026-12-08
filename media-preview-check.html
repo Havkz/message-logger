@@ -81,10 +81,26 @@ video, .sample { display: block; width: 100px; height: 60px; }
         };
         const entries = [capture('2', 'GIFV', {embeds: [embed]}), capture('3', '', {attachments: [attachment]}),
             capture('4', 'Edited upload', {attachments: [attachment]}, true), capture('5', 'GIFV without markup', {embeds: [embed]})];
+        const reactionEntry = capture('7', '<div class="reactionInner_fixture"><div class="emoji" role="img" aria-label="thumbsup" style="background-image:url(/assets/thumb.svg)"></div><span>3</span></div>' +
+            '<div class="reactionInner_fixture"><div class="emoji" role="img" aria-label="party" style="background-image:url(https://cdn.discordapp.com/emojis/123456789012345678.webp)"></div><span>2</span></div>' +
+            '<div class="emoji" role="img" style="background-image:url(https://example.com/unsafe.svg)"></div>',
+            {reactions: [{emoji: {name: '👍'}}, {emoji: {id: '123456789012345678', name: 'party'}}]});
         check('Empty-text upload captured', entries[1]?.before === '');
         const restoredLogger = new module.exports();
         const stored = JSON.parse(JSON.stringify(entries));
         const restore = entry => entry && restoredLogger.nativeVersion(entry, entry.type, document);
+        const reactionSnapshot = JSON.parse(JSON.stringify(reactionEntry));
+        const reactionRow = restore(reactionSnapshot);
+        const [thumb, custom, unsafe] = reactionRow.querySelectorAll('.emoji');
+        check('Standard and custom reaction graphics survive snapshot serialization without changing counts', thumb.style.backgroundImage.includes('discord.com/assets/thumb.svg') && custom.style.backgroundImage.includes('/emojis/123456789012345678.webp') && [...reactionRow.querySelectorAll('[class*="reactionInner_"] span')].map(node => node.textContent).join(',') === '3,2');
+        const stripBackgrounds = node => {
+            if (node?.textStyles) delete node.textStyles['background-image'];
+            node?.children?.forEach(stripBackgrounds);
+        };
+        stripBackgrounds(reactionSnapshot.layout);
+        const [oldThumb, oldCustom] = restore(reactionSnapshot).querySelectorAll('.emoji');
+        check('Old snapshots recover Unicode and custom reactions from saved metadata', oldThumb.textContent === '👍' && oldCustom.style.backgroundImage.includes('/emojis/123456789012345678.webp'));
+        check('Untrusted emoji backgrounds are not restored', !unsafe.style.backgroundImage);
         const restored = stored.map(restore);
         restored.forEach(row => row && output.append(row));
         const [deleted, upload, edited, fallback] = restored;
